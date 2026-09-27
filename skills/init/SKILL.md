@@ -22,6 +22,15 @@ Set up dispatcher mode for this repository. Propose, then write only after the u
      Add `{"capacity": 1, "note": "..."}` entries for non-file resources such as `device`.
      Do NOT try to lock ordinary source files.
 
+   - `documentation`: `changelog` (default `CHANGELOG.md`; null to disable), `fragments_dir`
+     (default `.changes`), `history` (tracked JSONL index, default `.claude/history.jsonl`; null to
+     disable), `design_docs` (the project's real design/architecture docs, e.g. `CLAUDE.md`,
+     `docs/*.md`), `adr_dir` (e.g. `docs/adr`, or null for no ADRs). Check each path with
+     `git check-ignore -v`; if the history file or changelog would be ignored, propose a tracked
+     location instead (e.g. `docs/history.jsonl`).
+   - Design docs that several tasks may edit (CLAUDE.md, architecture docs) should also be
+     exclusive resources, one per document.
+
 3. **Worktree setup:**
    - `.claude/settings.json`: merge in `{"worktree": {"baseRef": "head"}}` (keep existing keys).
    - `.worktreeinclude` at the repo root: gitignored files that builds need in a fresh checkout

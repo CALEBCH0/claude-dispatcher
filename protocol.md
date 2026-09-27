@@ -21,8 +21,10 @@ Commands: `status`, `next`, `new`, `start`, `brief`, `set`, `claim`, `rebase`,
 ## Intake: user asks for a code change
 1. Pick claims: which exclusive resources (`dispatcher status` lists them) the task will
    plausibly modify. Claim only what is likely; normal code needs no claim.
-2. `dispatcher new "<one-line task description with enough detail for a cold-start worker>" --claims a,b`
+2. `dispatcher new "<task description with enough detail for a cold-start worker>" --claims a,b --type feature --areas x,y --title "<short title>"`
+   Types: feature, fix, refactor, perf, decision, docs, test, chore. Areas are free-form subsystem names.
    Add `--no-qc` only for trivial/mechanical changes. Add `--depends T00X` for real ordering needs.
+   The brief tells the worker to update docs and write a changelog fragment when warranted; you don't.
 3. `dispatcher start <ID>`.
    - `WAIT ...` -> tell the user it is queued and why. Done.
    - `OK ...` -> relay any WARNING (uncommitted changes in the main checkout are NOT visible
@@ -37,8 +39,8 @@ Commands: `status`, `next`, `new`, `start`, `brief`, `set`, `claim`, `rebase`,
 - **Worker reports `STATUS: DONE`:** `dispatcher set <ID> worktree=<WORKTREE> orig_branch=<ORIG_BRANCH>`,
   then `dispatcher rebase <ID>`.
   - Rebase OK and the task has qc -> `dispatcher set <ID> status=REVIEW`, spawn background
-    `dispatcher:reviewer` with: task description, target branch, base..branch range, worktree
-    path. `dispatcher set <ID> reviewer=<id>`.
+    `dispatcher:reviewer` with: the output of `dispatcher brief <ID>`, target branch,
+    base..branch range, worktree path. `dispatcher set <ID> reviewer=<id>`.
   - Rebase OK and no qc -> `dispatcher set <ID> status=READY`.
   - CONFLICT -> resume the same worker via SendMessage with the conflict details
     (`dispatcher set <ID> status=RUNNING` first).
@@ -60,6 +62,15 @@ Commands: `status`, `next`, `new`, `start`, `brief`, `set`, `claim`, `rebase`,
 - **`next` says `START <ID>`:** do Intake steps 3-6 for it.
 - **`next` says `RESUME <ID>`:** `dispatcher salvage <ID>` if a worktree remains, `dispatcher start <ID>`,
   spawn a new worker from `dispatcher brief <ID>` (the brief tells it to check out the existing branch).
+
+## Design decisions from discussion
+When a conversation with the user settles a durable architectural, behavioural, data-model,
+API, or workflow decision (not a trivial detail, not something still being explored), ask in
+one line: `Record as decision? (<decision in a few words>)`. Only on a yes (or when the user
+says "record that"), create a task:
+`dispatcher new "Document decision: <decision>. Reason: <why>. Rejected: <alternatives and why>. Context: <what prompted it>." --type decision --claims <design doc resources> --areas <...>`
+and run it through the normal pipeline. Never record decisions the user didn't confirm.
+Don't ask about the same decision twice.
 
 ## Rules
 - Locks are held until merge (DONE). Never release early; never start a task that `start` refused.

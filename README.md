@@ -27,10 +27,21 @@ YOU -> ORCHESTRATOR (main session, dispatch only)
 `INTERRUPTED`, `CANCELLED`. Exclusive-resource locks are held from `RUNNING` until `DONE`,
 so a queued task always starts from the post-merge state (no duplicate DB migrations).
 
+## Documentation
+The worker owns the whole task artifact: code, the design docs it makes stale, and a changelog
+fragment `.changes/<ID>.md` (`Added|Changed|Fixed|Removed: <text>` per line) when user-visible.
+Code and docs go in separate commits (`feat(T024): ...`, `docs(T024): ...`). The reviewer checks docs
+too. The integrator then deterministically folds the fragment into `CHANGELOG.md` (under
+`## Unreleased`), appends one line to the history index (JSONL: task, title, type, areas, claims,
+commits, mergedAt), and commits that as `chore(<ID>): ...`. Workers may not edit the changelog or
+history directly. Confirmed design decisions from discussion become `--type decision` tasks that
+go through the same pipeline.
+
 ## Per-project files
 | File | Tracked? | Content |
 |---|---|---|
-| `.claude/dispatcher.json` | yes (ideally) | commands, exclusive resources, `max_workers`, `target_branch` |
+| `.claude/dispatcher.json` | yes (ideally) | commands, exclusive resources, documentation paths, `max_workers`, `target_branch` |
+| `CHANGELOG.md`, `.changes/`, history JSONL | yes | written only by the integrator / fragments by workers |
 | `.claude/settings.json` | project choice | `{"worktree": {"baseRef": "head"}}` |
 | `.worktreeinclude` | yes | gitignored files builds need (e.g. `local.properties`) |
 | `.claude/runtime/` | **no** | `tasks.json`, logs (machine-local) |

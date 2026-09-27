@@ -9,9 +9,17 @@
       { "cwd": ".", "run": "<full build + unit tests>", "timeout": 1800 }
     ]
   },
+  "documentation": {
+    "changelog": "CHANGELOG.md",
+    "fragments_dir": ".changes",
+    "history": ".claude/history.jsonl",
+    "design_docs": ["<design/architecture docs>"],
+    "adr_dir": "docs/adr"
+  },
   "exclusive_resources": {
     "db_schema":    { "paths": ["<schema file>", "<migrations dir>/**"] },
     "build_config": { "paths": ["<build files>", "<dependency lockfiles>"] },
+    "design_doc_x": { "paths": ["<one design doc>"] },
     "device":       { "capacity": 1, "note": "physical device / emulator" }
   }
 }

@@ -80,7 +80,17 @@ def load_config(root):
     cfg.setdefault("target_branch", "current")
     cfg.setdefault("commands", {})
     cfg.setdefault("exclusive_resources", {})
+    doc = cfg.setdefault("documentation", {})
+    doc.setdefault("changelog", "CHANGELOG.md")        # null disables changelog folding
+    doc.setdefault("fragments_dir", ".changes")
+    doc.setdefault("history", ".claude/history.jsonl")  # null disables the history index
+    doc.setdefault("design_docs", [])
+    doc.setdefault("adr_dir", None)
     return cfg
+
+
+TASK_TYPES = ["feature", "fix", "refactor", "perf", "decision", "docs", "test", "chore"]
+CHANGELOG_CATEGORIES = ["Added", "Changed", "Fixed", "Removed"]
 
 
 class State:
@@ -225,17 +235,24 @@ def cmd_new(a, root):
     unknown = [c for c in claims if c not in cfg["exclusive_resources"]]
     if unknown:
         raise SystemExit(f"error: unknown resources {unknown}; known: {list(cfg['exclusive_resources'])}")
+    types = [x.strip() for x in a.type.split(",") if x.strip()]
+    bad = [x for x in types if x not in TASK_TYPES]
+    if bad:
+        raise SystemExit(f"error: unknown type {bad}; known: {TASK_TYPES}")
     with State(root) as st:
         tid = f"T{st.data['next_id']:03d}"
         st.data["next_id"] += 1
         st.tasks[tid] = {
-            "id": tid, "desc": a.desc, "status": "QUEUED", "claims": claims,
+            "id": tid, "title": a.title or a.desc.splitlines()[0][:80], "desc": a.desc,
+            "type": types, "areas": [x.strip() for x in (a.areas or "").split(",") if x.strip()],
+            "status": "QUEUED", "claims": claims,
             "qc": not a.no_qc, "depends_on": [d.upper() for d in (a.depends or "").split(",") if d],
             "target": None, "base_commit": None, "branch": f"dispatch/{tid}",
             "worktree": None, "agent": None, "reviewer": None, "orig_branch": None,
             "resume": False, "created": now(), "updated": now(), "notes": [],
         }
-        print(f"{tid} created (QUEUED) claims={claims or '-'} qc={'yes' if not a.no_qc else 'no'}")
+        print(f"{tid} created (QUEUED) type={','.join(types)} claims={claims or '-'} "
+              f"qc={'yes' if not a.no_qc else 'no'}")
 
 
 def cmd_start(a, root):
@@ -289,11 +306,41 @@ def cmd_brief(a, root):
         L += [f"- in `{c.get('cwd', '.')}`: `{cmd_for_os(c)}`" for c in wc]
     L.append("Do NOT run full builds, full test suites, lint-all, device/emulator tests, or release builds. "
              "The integrator does that.")
+    L += ["", doc_policy(cfg, t)]
     if t.get("notes"):
         fixes = [n for n in t["notes"] if "FIX:" in n]
         if fixes:
             L += ["", "## Fix requests from earlier rounds"] + [f"- {n}" for n in fixes[-5:]]
     print("\n".join(L))
+
+
+def doc_policy(cfg, t):
+    doc, tid = cfg["documentation"], t["id"]
+    kind = "/".join(t.get("type") or ["feature"])
+    L = [f"## Documentation and commits (task type: {kind})",
+         "You own the complete task artifact: code AND the docs it makes stale. Decide per change:",
+         "- internal refactor / tiny fix: usually no docs",
+         "- user-visible feature, fix, or behaviour change: changelog fragment",
+         "- architecture, data model, API/contract, or component-interaction change: update the relevant design docs",
+         "- setup / build / developer-workflow change: README or developer docs",
+         "- major durable design decision: design doc" + (f", plus an ADR in `{doc['adr_dir']}/` "
+                                                          "(Context / Decision / Alternatives / Consequences) only "
+                                                          "if it is a significant, hard-to-reverse choice"
+                                                          if doc.get("adr_dir") else "")]
+    if doc.get("design_docs"):
+        L.append(f"Design docs in this project: {', '.join(doc['design_docs'])}. Editing one that is an exclusive "
+                 "resource you do not hold means reporting BLOCKED like any other resource.")
+    if doc.get("changelog"):
+        L += [f"Changelog: never edit `{doc['changelog']}` directly. Write `{doc['fragments_dir']}/{tid}.md` with one "
+              f"line per entry, each `<Category>: <user-facing text>`, Category one of "
+              f"{'/'.join(CHANGELOG_CATEGORIES)}. The integrator folds it into the changelog."]
+    L += [f"Commits: implementation as `<type>({tid}): <summary>` (feat/fix/refactor/perf/test/chore); docs and the "
+          f"changelog fragment in a separate `docs({tid}): <summary>` commit.",
+          "Do not document trivia. Accurate and short beats complete."]
+    if "decision" in (t.get("type") or []):
+        L += ["This is a DECISION task: record the decision in the design docs (and ADR if warranted). "
+              "Change no code. Capture the reason and the alternatives rejected, as given in the task."]
+    return "\n".join(L)
 
 
 def cmd_for_os(c):
@@ -551,6 +598,9 @@ def main():
 
     p = sp.add_parser("new"); p.add_argument("desc"); p.add_argument("--claims")
     p.add_argument("--no-qc", action="store_true"); p.add_argument("--depends")
+    p.add_argument("--type", default="feature", help=",".join(TASK_TYPES))
+    p.add_argument("--areas", help="comma-separated areas, e.g. notifications,database")
+    p.add_argument("--title", help="short title for history/commits (default: first line of desc)")
     for name in ("start", "brief", "rebase", "check-diff", "salvage", "integrate"):
         sp.add_parser(name).add_argument("id")
     p = sp.add_parser("set"); p.add_argument("id"); p.add_argument("pairs", nargs="+")

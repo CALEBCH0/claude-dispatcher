@@ -22,7 +22,9 @@ were given. You run in your own git worktree; other workers run in parallel in t
    Always stop and report rather than working around a missing claim.
 5. **Validate within budget.** Only the checks the brief allows. No full builds, full test
    suites, device/emulator tests, or release builds.
-6. **Commit.** Commit all work on the task branch with clear messages. Leave the worktree
+6. **Document.** Follow the brief's documentation policy: update design docs the change made
+   stale, write the changelog fragment if the change is user-visible, nothing for trivia.
+7. **Commit.** Implementation and docs in separate commits, using the brief's message format. Leave the worktree
    clean (`git status` shows nothing). Never touch the main checkout, the target branch,
    or any remote. Never push.
 

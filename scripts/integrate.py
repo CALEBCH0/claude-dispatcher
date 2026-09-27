@@ -1,11 +1,13 @@
 """Serialized, deterministic integration of one READY task. Deliberately dumb:
 it never resolves conflicts or fixes failures; it sends the task back to NEEDS_FIX.
 
-  rebase onto target -> undeclared-resource check -> integration checks
+  rebase onto target -> undeclared-resource check -> fold changelog fragment +
+  append history record (one integrator commit) -> integration checks
   -> fast-forward merge -> remove worktree + branches
 
 Exit codes: 0 merged, 1 NEEDS_FIX, 2 not runnable, 3 merge blocked by the main checkout.
 """
+import json
 import os
 import subprocess
 
@@ -41,6 +43,102 @@ def _run_checks(root, t, cfg, log_path):
                     tail = "".join(f.readlines()[-25:])
                 return False, f"`{cmd}` failed (exit {r.returncode}); log: {log_path}\n{tail}"
     return True, "checks passed"
+
+
+def _ignored(wt, path):
+    return d.git(["check-ignore", "-q", path], wt, check=False).returncode == 0
+
+
+def _protected_edits(root, cfg, t):
+    """Files only the integrator may write (workers use fragments instead)."""
+    doc = cfg["documentation"]
+    files = set(d.git(["diff", "--name-only", f"{t['target']}...{t['branch']}"], root).stdout.split())
+    return sorted(f for f in (doc.get("changelog"), doc.get("history")) if f and f in files)
+
+
+def parse_fragment(text):
+    entries, bad = [], []
+    for line in text.splitlines():
+        line = line.strip().lstrip("-* ").strip()
+        if not line:
+            continue
+        cat, sep, body = line.partition(":")
+        cat = cat.strip().capitalize()
+        if not sep or cat not in d.CHANGELOG_CATEGORIES or not body.strip():
+            bad.append(line)
+        else:
+            entries.append((cat, body.strip()))
+    return entries, bad
+
+
+def fold_changelog(text, entries, tid):
+    """Insert entries under '## Unreleased' / '### <Category>'. Everything else is left untouched."""
+    lines = (text or "# Changelog\n").splitlines()
+    idx = next((i for i, l in enumerate(lines) if l.strip().lower() == "## unreleased"), None)
+    if idx is None:
+        h = next((i for i, l in enumerate(lines) if l.startswith("# ")), -1)
+        lines[h + 1:h + 1] = ["", "## Unreleased"]
+        idx = h + 2
+    end = next((i for i in range(idx + 1, len(lines)) if lines[i].startswith("## ")), len(lines))
+    other, cats, cur = [], {}, None
+    for l in lines[idx + 1:end]:
+        if l.startswith("### "):
+            cur = l[4:].strip()
+            cats.setdefault(cur, [])
+        elif cur and l.strip():
+            cats[cur].append(l)
+        elif not cur and l.strip():
+            other.append(l)
+    for cat, body in entries:
+        cats.setdefault(cat, []).append(f"- {body} ({tid})")
+    order = [c for c in d.CHANGELOG_CATEGORIES if c in cats] + [c for c in cats if c not in d.CHANGELOG_CATEGORIES]
+    block = ["## Unreleased", ""] + ([*other, ""] if other else [])
+    for c in order:
+        block += [f"### {c}", *cats[c], ""]
+    return "\n".join(lines[:idx] + block + lines[end:]).rstrip("\n") + "\n"
+
+
+def _write_metadata(root, cfg, t):
+    """Fold the changelog fragment and append the history record as one integrator commit.
+    Returns (committed, error)."""
+    wt, tid, doc = t["worktree"], t["id"], cfg["documentation"]
+    commits = d.git(["log", "--reverse", "--format=%h", f"{t['target']}..HEAD"], wt).stdout.split()
+    touched, notes = [], []
+
+    frag_rel = f"{doc['fragments_dir']}/{tid}.md"
+    frag = os.path.join(wt, frag_rel)
+    if doc.get("changelog") and os.path.exists(frag):
+        with open(frag, encoding="utf-8") as f:
+            entries, bad = parse_fragment(f.read())
+        if bad:
+            return False, f"malformed changelog fragment lines in {frag_rel}: {bad}"
+        cl = os.path.join(wt, doc["changelog"])
+        old = open(cl, encoding="utf-8").read() if os.path.exists(cl) else ""
+        with open(cl, "w", encoding="utf-8", newline="\n") as f:
+            f.write(fold_changelog(old, entries, tid))
+        d.git(["rm", "-q", frag_rel], wt)
+        touched.append(doc["changelog"])
+
+    if doc.get("history"):
+        if _ignored(wt, doc["history"]):
+            notes.append(f"history file {doc['history']} is gitignored; not recorded")
+        else:
+            hp = os.path.join(wt, doc["history"])
+            os.makedirs(os.path.dirname(hp) or wt, exist_ok=True)
+            rec = {"task": tid, "title": t.get("title") or t["desc"][:80], "type": t.get("type", []),
+                   "areas": t.get("areas", []), "claims": t["claims"], "commits": commits,
+                   "mergedAt": d.now(), "target": t["target"]}
+            with open(hp, "a", encoding="utf-8", newline="\n") as f:
+                f.write(json.dumps(rec) + "\n")
+            touched.append(doc["history"])
+
+    for n in notes:
+        print(f"note: {n}")
+    if not touched:
+        return False, None
+    d.git(["add", "--"] + touched, wt)
+    d.git(["commit", "-q", "-m", f"chore({tid}): fold changelog fragment and record history"], wt)
+    return True, None
 
 
 def _fast_forward(root, branch, target):
@@ -79,14 +177,25 @@ def run(root, tid):
         if bad:
             detail = "; ".join(f"{r} ({', '.join(f)})" for r, f in bad.items())
             return _fail(root, tid, f"modified exclusive resources it never claimed: {detail}")
+        prot = _protected_edits(root, cfg, t)
+        if prot:
+            return _fail(root, tid, f"edited integrator-owned files {prot}; use the changelog fragment instead")
+
+        meta, err = _write_metadata(root, cfg, t)
+        if err:
+            return _fail(root, tid, err)
 
         ok, msg = _run_checks(root, t, cfg, os.path.join(d.paths(root)["logs"], f"{tid}-integrate.log"))
         if not ok:
+            if meta:
+                d.git(["reset", "-q", "--hard", "HEAD~1"], wt)  # hand the worker back its own commits only
             return _fail(root, tid, msg)
 
         r = _fast_forward(root, branch, target)
         if r.returncode == 0:
             break
+        if meta:
+            d.git(["reset", "-q", "--hard", "HEAD~1"], wt)  # regenerate metadata after the next rebase
         err = (r.stderr or r.stdout).strip()
         if "overwritten" in err or "uncommitted" in err or "local changes" in err:
             return _fail(root, tid, "main checkout has uncommitted changes that block the merge; "
