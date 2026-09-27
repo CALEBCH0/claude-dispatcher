@@ -9,6 +9,7 @@ it never resolves conflicts or fixes failures; it sends the task back to NEEDS_F
 Exit codes: 0 merged, 1 NEEDS_FIX, 2 not runnable, 3 merge blocked by the main checkout.
 """
 import json
+import locale
 import os
 import subprocess
 
@@ -25,6 +26,16 @@ def _fail(root, tid, msg, code=1, status="NEEDS_FIX"):
     return code
 
 
+def local_exe(cmd, cwd):
+    """Claude Code sets NoDefaultCurrentDirectoryInExePath=1, so cmd.exe won't run `gradlew.bat`
+    from the working directory. Rewrite a bare first token that names a file in cwd to its
+    absolute path (also fine on POSIX, where `gradlew` would need `./` anyway)."""
+    first, sep, rest = cmd.strip().partition(" ")
+    if first and not os.path.dirname(first) and os.path.isfile(os.path.join(cwd, first)):
+        return f'"{os.path.join(cwd, first)}"{sep}{rest}'
+    return cmd
+
+
 def _run_checks(root, t, cfg, log_path):
     checks = cfg["commands"].get("integration_check", [])
     if not checks:
@@ -33,15 +44,20 @@ def _run_checks(root, t, cfg, log_path):
     with open(log_path, "w", encoding="utf-8") as log:
         for c in checks:
             cwd = os.path.join(t["worktree"], c.get("cwd", "."))
-            cmd = d.cmd_for_os(c)
+            cmd = local_exe(d.cmd_for_os(c), cwd)
             log.write(f"$ ({c.get('cwd', '.')}) {cmd}\n")
             log.flush()
             r = subprocess.run(cmd, cwd=cwd, shell=True, stdout=log, stderr=subprocess.STDOUT,
                                timeout=c.get("timeout", 1800))
             if r.returncode != 0:
                 log.close()
-                with open(log_path, encoding="utf-8", errors="replace") as f:
-                    tail = "".join(f.readlines()[-25:])
+                with open(log_path, "rb") as f:
+                    raw = f.read()
+                try:
+                    text = raw.decode("utf-8")
+                except UnicodeDecodeError:  # tools write in the console code page (e.g. cp949)
+                    text = raw.decode(locale.getpreferredencoding(False), errors="replace")
+                tail = "".join(text.splitlines(keepends=True)[-25:])
                 return False, f"`{cmd}` failed (exit {r.returncode}); log: {log_path}\n{tail}"
     return True, "checks passed"
 

@@ -317,7 +317,8 @@ def cmd_brief(a, root):
     wc = cfg["commands"].get("worker_check", [])
     if wc:
         L.append("Run only these checks (plus narrowly targeted tests for code you changed):")
-        L += [f"- in `{c.get('cwd', '.')}`: `{cmd_for_os(c)}`" for c in wc]
+        L += [f"- in `{c.get('cwd', '.')}`: `{bash_form(cmd_for_os(c), os.path.join(root, c.get('cwd', '.')))}`"
+              for c in wc]
     L.append("Do NOT run full builds, full test suites, lint-all, device/emulator tests, or release builds. "
              "The integrator does that.")
     L += ["", doc_policy(cfg, t)]
@@ -372,6 +373,15 @@ def doc_policy(cfg, t):
           "Do not document trivia. Accurate and short beats complete. Docs describe the current truth, "
           "not the history of the discussion."]
     return "\n".join(L)
+
+
+def bash_form(cmd, cwd):
+    """Workers run checks through the Bash tool, which never searches the current directory:
+    `gradlew.bat ...` must be `./gradlew.bat ...`."""
+    first, sep, rest = cmd.strip().partition(" ")
+    if first and not os.path.dirname(first) and os.path.isfile(os.path.join(cwd, first)):
+        return f"./{first}{sep}{rest}"
+    return cmd
 
 
 def cmd_for_os(c):
