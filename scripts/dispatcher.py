@@ -616,6 +616,28 @@ def cmd_cleanup(a, root):
     print("cleanup done")
 
 
+def cmd_dispatch(a, root):
+    """new + start + brief in one call (one orchestrator round-trip instead of three).
+    Prints `WAIT ...` if the task was queued, else `OK ...` followed by the worker brief."""
+    import contextlib
+    import io
+    buf = io.StringIO()
+    with contextlib.redirect_stdout(buf):
+        cmd_new(a, root)
+    tid = buf.getvalue().split()[0]
+    a.id = tid
+    buf = io.StringIO()
+    with contextlib.redirect_stdout(buf):
+        cmd_start(a, root)
+    out = buf.getvalue().strip()
+    if out.startswith("WAIT"):
+        print(f"{out}\n{tid} stays QUEUED; `dispatcher next` will say START when it can run.")
+        return
+    print(out)
+    print("=" * 20 + " BRIEF (pass verbatim to dispatcher:worker) " + "=" * 20)
+    cmd_brief(a, root)
+
+
 def cmd_integrate(a, root):
     sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
     import integrate
@@ -623,16 +645,22 @@ def cmd_integrate(a, root):
 
 
 def main():
+    for s in (sys.stdout, sys.stderr):  # Windows consoles default to cp1252; task text has any unicode
+        try:
+            s.reconfigure(encoding="utf-8", errors="replace")
+        except (AttributeError, ValueError):
+            pass
     ap = argparse.ArgumentParser(prog="dispatcher")
     ap.add_argument("--root", help="repo root (default: main checkout of cwd)")
     sp = ap.add_subparsers(dest="cmd", required=True)
 
-    p = sp.add_parser("new"); p.add_argument("desc"); p.add_argument("--claims")
-    p.add_argument("--no-qc", action="store_true"); p.add_argument("--depends")
-    p.add_argument("--qc", action="store_true", help="force review even for types that skip it by default")
-    p.add_argument("--type", default="feature", help=",".join(TASK_TYPES))
-    p.add_argument("--areas", help="comma-separated areas, e.g. notifications,database")
-    p.add_argument("--title", help="short title for history/commits (default: first line of desc)")
+    for name in ("new", "dispatch"):
+        p = sp.add_parser(name); p.add_argument("desc"); p.add_argument("--claims")
+        p.add_argument("--no-qc", action="store_true"); p.add_argument("--depends")
+        p.add_argument("--qc", action="store_true", help="force review even for types that skip it by default")
+        p.add_argument("--type", default="feature", help=",".join(TASK_TYPES))
+        p.add_argument("--areas", help="comma-separated areas, e.g. notifications,database")
+        p.add_argument("--title", help="short title for history/commits (default: first line of desc)")
     for name in ("start", "brief", "rebase", "check-diff", "salvage", "integrate"):
         sp.add_parser(name).add_argument("id")
     p = sp.add_parser("set"); p.add_argument("id"); p.add_argument("pairs", nargs="+")

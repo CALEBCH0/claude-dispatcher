@@ -19,7 +19,7 @@ def main():
     cwd = inp.get("cwd") or os.environ.get("CLAUDE_PROJECT_DIR") or os.getcwd()
     try:
         common = subprocess.run(["git", "rev-parse", "--path-format=absolute", "--git-common-dir"],
-                                cwd=cwd, capture_output=True, text=True).stdout.strip()
+                                cwd=cwd, capture_output=True, text=True, encoding="utf-8", errors="replace").stdout.strip()
     except Exception:
         return
     if not common:
@@ -27,17 +27,22 @@ def main():
     root = os.path.dirname(common)
     if not os.path.exists(os.path.join(root, ".claude", "dispatcher.json")):
         return
-    if os.path.normcase(os.path.normpath(cwd)) != os.path.normcase(os.path.normpath(root)):
-        return  # a session started inside a worktree is a worker context, not the dispatcher
+    top = subprocess.run(["git", "rev-parse", "--show-toplevel"], cwd=cwd, capture_output=True,
+                         text=True, encoding="utf-8", errors="replace").stdout.strip()
+    try:
+        if not os.path.samefile(top, root):
+            return  # a session started inside a worktree is a worker context, not the dispatcher
+    except OSError:
+        return
 
     source = inp.get("source", "startup")
     cli = [sys.executable, os.path.join(here, "dispatcher.py"), "--root", root]
     board = ""
     if source in ("startup", "resume"):
         board += subprocess.run(cli + ["reconcile", "--source", source], capture_output=True,
-                                text=True).stdout.strip() + "\n"
-    board += subprocess.run(cli + ["status"], capture_output=True, text=True).stdout.strip()
-    board += "\nnext:\n" + subprocess.run(cli + ["next"], capture_output=True, text=True).stdout.strip()
+                                text=True, encoding="utf-8", errors="replace").stdout.strip() + "\n"
+    board += subprocess.run(cli + ["status"], capture_output=True, text=True, encoding="utf-8", errors="replace").stdout.strip()
+    board += "\nnext:\n" + subprocess.run(cli + ["next"], capture_output=True, text=True, encoding="utf-8", errors="replace").stdout.strip()
 
     with open(os.path.join(plugin_root, "protocol.md"), encoding="utf-8") as f:
         protocol = f.read()

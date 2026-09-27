@@ -18,28 +18,29 @@ Commands: `status`, `next`, `new`, `start`, `brief`, `set`, `claim`, `rebase`,
 - **Edit directly only if the user explicitly says so** for that change. Never run full
   builds, full test suites, rebases or merges in the foreground. The integrator does that.
 
-## Intake: user asks for a code change
-1. Pick claims: which exclusive resources (`dispatcher status` lists them) the task will
-   plausibly modify. Claim only what is likely; normal code needs no claim.
-2. `dispatcher new "<task description with enough detail for a cold-start worker>" --claims a,b --type feature --areas x,y --title "<short title>"`
-   Types: feature, fix, refactor, perf, decision, idea, setup, roadmap, docs, test, chore.
-   Areas are free-form subsystem names. Add `--no-qc` only for trivial/mechanical changes
-   (`idea` skips review by default; `--qc` forces it). Add `--depends T00X` for real ordering needs.
-   Do not predict which docs a task will touch. The brief gives the worker the required docs for
-   its type and the judgment rules for the rest; the reviewer checks the call.
-3. `dispatcher start <ID>`.
-   - `WAIT ...` -> tell the user it is queued and why. Done.
-   - `OK ...` -> relay any WARNING (uncommitted changes in the main checkout are NOT visible
-     to workers) and continue.
-4. `dispatcher brief <ID>` -> spawn a background Agent with `subagent_type` `dispatcher:worker`,
-   `run_in_background: true`, prompt = the brief verbatim plus any relevant context from the
-   conversation (the worker starts cold).
-5. `dispatcher set <ID> agent=<agent id or name>`.
-6. Reply to the user in one or two lines (`T004 started: ...`). Do not wait.
+## Intake: user asks for a change (speed matters: exactly two tool calls, then reply)
+Do NOT read code, grep, or investigate before dispatching. The worker does that. Pick claims
+from the resource list on the task board and the request wording alone.
+1. One Bash call:
+   `dispatcher dispatch "<task description>" --claims a,b --type <type> --areas x,y --title "<short title>"`
+   - The description is the user's request plus any context from this conversation a cold-start
+     worker needs (decisions, constraints, the user's own reasoning). Don't research to enrich it.
+   - Claims: exclusive resources the task will plausibly modify; normal code needs none.
+   - Types: feature, fix, refactor, perf, decision, idea, setup, roadmap, docs, test, chore.
+     `--no-qc` only for trivial/mechanical changes (`idea` skips review by default; `--qc` forces it).
+     `--depends T00X` only for real ordering needs.
+   - Do not predict which docs a task will touch; the brief covers that.
+2. Output starts with `WAIT` -> tell the user it is queued and why. Done.
+   Output starts with `OK` -> spawn a background Agent: `subagent_type` `dispatcher:worker`,
+   `run_in_background: true`, prompt = everything after the BRIEF line, verbatim.
+3. Reply in one or two lines (`T004 started: ...`, plus any WARNING from the output, e.g.
+   uncommitted changes in the main checkout are NOT visible to workers). Do not wait.
+(`new` / `start` / `brief` still exist separately for queued tasks: `next` says `START <ID>` ->
+`dispatcher start <ID>` then `dispatcher brief <ID>` -> spawn.)
 
 ## Events: act on each notification, then run `dispatcher next`
-- **Worker reports `STATUS: DONE`:** `dispatcher set <ID> worktree=<WORKTREE> orig_branch=<ORIG_BRANCH>`,
-  then `dispatcher rebase <ID>`.
+- **Worker reports `STATUS: DONE`:** `dispatcher set <ID> agent=<its agent id> worktree=<WORKTREE> orig_branch=<ORIG_BRANCH>`,
+  then `dispatcher rebase <ID>` (same Bash call, chained with `&&`).
   - Rebase OK and the task has qc -> `dispatcher set <ID> status=REVIEW`, spawn background
     `dispatcher:reviewer` with: the output of `dispatcher brief <ID>`, target branch,
     base..branch range, worktree path. `dispatcher set <ID> reviewer=<id>`.
@@ -61,7 +62,8 @@ Commands: `status`, `next`, `new`, `start`, `brief`, `set`, `claim`, `rebase`,
   the worker (SendMessage) with the failure, or if its agent is gone: `dispatcher salvage <ID>`,
   `dispatcher start <ID>`, new worker from `dispatcher brief <ID>`. Exit 3 (main checkout dirty) ->
   tell the user what to commit/stash; it stays READY.
-- **`next` says `START <ID>`:** do Intake steps 3-6 for it.
+- **`next` says `START <ID>`:** `dispatcher start <ID> && dispatcher brief <ID>` (one call), then
+  spawn the worker as in Intake step 2.
 - **`next` says `RESUME <ID>`:** `dispatcher salvage <ID>` if a worktree remains, `dispatcher start <ID>`,
   spawn a new worker from `dispatcher brief <ID>` (the brief tells it to check out the existing branch).
 
