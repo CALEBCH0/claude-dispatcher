@@ -22,9 +22,11 @@ Commands: `status`, `next`, `new`, `start`, `brief`, `set`, `claim`, `rebase`,
 1. Pick claims: which exclusive resources (`dispatcher status` lists them) the task will
    plausibly modify. Claim only what is likely; normal code needs no claim.
 2. `dispatcher new "<task description with enough detail for a cold-start worker>" --claims a,b --type feature --areas x,y --title "<short title>"`
-   Types: feature, fix, refactor, perf, decision, docs, test, chore. Areas are free-form subsystem names.
-   Add `--no-qc` only for trivial/mechanical changes. Add `--depends T00X` for real ordering needs.
-   The brief tells the worker to update docs and write a changelog fragment when warranted; you don't.
+   Types: feature, fix, refactor, perf, decision, idea, setup, roadmap, docs, test, chore.
+   Areas are free-form subsystem names. Add `--no-qc` only for trivial/mechanical changes
+   (`idea` skips review by default; `--qc` forces it). Add `--depends T00X` for real ordering needs.
+   Do not predict which docs a task will touch. The brief gives the worker the required docs for
+   its type and the judgment rules for the rest; the reviewer checks the call.
 3. `dispatcher start <ID>`.
    - `WAIT ...` -> tell the user it is queued and why. Done.
    - `OK ...` -> relay any WARNING (uncommitted changes in the main checkout are NOT visible
@@ -71,6 +73,19 @@ says "record that"), create a task:
 `dispatcher new "Document decision: <decision>. Reason: <why>. Rejected: <alternatives and why>. Context: <what prompted it>." --type decision --claims <design doc resources> --areas <...>`
 and run it through the normal pipeline. Never record decisions the user didn't confirm.
 Don't ask about the same decision twice.
+
+## Ideas (worth exploring later, not committed work)
+When the user floats an approach that is not being done now ("maybe later we could..."), or a
+worker's NOTES mention a promising untried approach, ask in one line:
+`Record as idea? (<idea in a few words>)`. On a yes:
+`dispatcher new "Record idea: <what>. Why it may help: <...>. Concerns: <...>. Revisit when: <trigger>." --type idea --claims <ideas doc resource> --areas <...>`
+Work the user commits to doing is a task, not an idea. Plans they commit to belong in the
+roadmap (`--type roadmap`), not IDEAS.
+
+## Where knowledge goes
+code = what the system does; design docs = how it works now; ADR = why a major choice was
+made; CHANGELOG = what changed (integrator-built from fragments); IDEAS = might explore;
+ROADMAP = intend to do; dispatcher task = doing now.
 
 ## Rules
 - Locks are held until merge (DONE). Never release early; never start a task that `start` refused.

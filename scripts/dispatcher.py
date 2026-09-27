@@ -86,10 +86,24 @@ def load_config(root):
     doc.setdefault("history", ".claude/history.jsonl")  # null disables the history index
     doc.setdefault("design_docs", [])
     doc.setdefault("adr_dir", None)
+    doc.setdefault("readme", "README.md")
+    doc.setdefault("ideas", None)       # e.g. docs/IDEAS.md
+    doc.setdefault("roadmap", None)     # e.g. docs/ROADMAP.md
+    # Path patterns that count as documentation. A diff touching only these skips build checks.
+    doc.setdefault("docs_paths", ["README.md", "CHANGELOG.md", "CLAUDE.md", "docs/**",
+                                  doc["fragments_dir"] + "/**"])
     return cfg
 
 
-TASK_TYPES = ["feature", "fix", "refactor", "perf", "decision", "docs", "test", "chore"]
+TASK_TYPES = ["feature", "fix", "refactor", "perf", "decision", "idea", "setup", "roadmap",
+              "docs", "test", "chore"]
+NO_QC_BY_DEFAULT = {"idea"}  # speculative, user-confirmed; review on request with --qc
+
+
+def is_doc_path(cfg, path):
+    doc = cfg["documentation"]
+    pats = list(doc["docs_paths"]) + [p for p in (doc.get("changelog"), doc.get("history")) if p]
+    return any(match_path(path, p) for p in pats)
 CHANGELOG_CATEGORIES = ["Added", "Changed", "Fixed", "Removed"]
 
 
@@ -246,13 +260,13 @@ def cmd_new(a, root):
             "id": tid, "title": a.title or a.desc.splitlines()[0][:80], "desc": a.desc,
             "type": types, "areas": [x.strip() for x in (a.areas or "").split(",") if x.strip()],
             "status": "QUEUED", "claims": claims,
-            "qc": not a.no_qc, "depends_on": [d.upper() for d in (a.depends or "").split(",") if d],
+            "qc": a.qc or (not a.no_qc and not NO_QC_BY_DEFAULT.intersection(types)), "depends_on": [d.upper() for d in (a.depends or "").split(",") if d],
             "target": None, "base_commit": None, "branch": f"dispatch/{tid}",
             "worktree": None, "agent": None, "reviewer": None, "orig_branch": None,
             "resume": False, "created": now(), "updated": now(), "notes": [],
         }
         print(f"{tid} created (QUEUED) type={','.join(types)} claims={claims or '-'} "
-              f"qc={'yes' if not a.no_qc else 'no'}")
+              f"qc={'yes' if st.tasks[tid]['qc'] else 'no'}")
 
 
 def cmd_start(a, root):
@@ -316,17 +330,36 @@ def cmd_brief(a, root):
 
 def doc_policy(cfg, t):
     doc, tid = cfg["documentation"], t["id"]
-    kind = "/".join(t.get("type") or ["feature"])
-    L = [f"## Documentation and commits (task type: {kind})",
-         "You own the complete task artifact: code AND the docs it makes stale. Decide per change:",
-         "- internal refactor / tiny fix: usually no docs",
-         "- user-visible feature, fix, or behaviour change: changelog fragment",
-         "- architecture, data model, API/contract, or component-interaction change: update the relevant design docs",
-         "- setup / build / developer-workflow change: README or developer docs",
-         "- major durable design decision: design doc" + (f", plus an ADR in `{doc['adr_dir']}/` "
-                                                          "(Context / Decision / Alternatives / Consequences) only "
-                                                          "if it is a significant, hard-to-reverse choice"
-                                                          if doc.get("adr_dir") else "")]
+    types = set(t.get("type") or ["feature"])
+    design = ", ".join(doc.get("design_docs") or []) or "the design docs"
+    adr = (f" and, only if it is a significant hard-to-reverse choice, an ADR in `{doc['adr_dir']}/` "
+           "(Context / Decision / Alternatives considered / Consequences; next free number)"
+           if doc.get("adr_dir") else "")
+    required = []
+    if "decision" in types:
+        required.append(f"Record the decision in {design}{adr}. Capture the reason and the rejected "
+                        "alternatives as given in the task. Change no code.")
+    if "idea" in types and doc.get("ideas"):
+        required.append(f"Add the idea to `{doc['ideas']}` under a fitting section heading: what to try, why it "
+                        "may help, concerns/costs, and the trigger for revisiting it. Change no code. This is not "
+                        "a task list: never phrase entries as TODOs.")
+    if "setup" in types and doc.get("readme"):
+        required.append(f"Update `{doc['readme']}` for the setup/build/workflow change.")
+    if "roadmap" in types and doc.get("roadmap"):
+        required.append(f"Update `{doc['roadmap']}` (committed plans only; speculative items belong in IDEAS).")
+    L = [f"## Documentation and commits (task type: {'/'.join(sorted(types))})",
+         "You own the complete task artifact: code AND the docs it makes stale."]
+    if required:
+        L += ["Required for this task type:"] + [f"- {r}" for r in required]
+    L += ["Your judgment (you have seen the actual change; the reviewer will check the call):",
+          "- user-meaningful new behaviour, fix, or removal: changelog fragment. Internal-only work: none",
+          f"- architecture, data model, API/contract, invariant, or component-interaction change: update {design}",
+          "- setup / build / developer-workflow change: README or developer docs",
+          f"- durable design decision made while implementing: {design}{adr}",
+          "- internal refactor / tiny fix: usually no docs"]
+    if doc.get("ideas"):
+        L.append(f"- promising approach you noticed but did not do: mention it under NOTES in your report "
+                 f"(the user decides whether it goes in `{doc['ideas']}`); do not edit IDEAS yourself unless required")
     if doc.get("design_docs"):
         L.append(f"Design docs in this project: {', '.join(doc['design_docs'])}. Editing one that is an exclusive "
                  "resource you do not hold means reporting BLOCKED like any other resource.")
@@ -336,10 +369,8 @@ def doc_policy(cfg, t):
               f"{'/'.join(CHANGELOG_CATEGORIES)}. The integrator folds it into the changelog."]
     L += [f"Commits: implementation as `<type>({tid}): <summary>` (feat/fix/refactor/perf/test/chore); docs and the "
           f"changelog fragment in a separate `docs({tid}): <summary>` commit.",
-          "Do not document trivia. Accurate and short beats complete."]
-    if "decision" in (t.get("type") or []):
-        L += ["This is a DECISION task: record the decision in the design docs (and ADR if warranted). "
-              "Change no code. Capture the reason and the alternatives rejected, as given in the task."]
+          "Do not document trivia. Accurate and short beats complete. Docs describe the current truth, "
+          "not the history of the discussion."]
     return "\n".join(L)
 
 
@@ -598,6 +629,7 @@ def main():
 
     p = sp.add_parser("new"); p.add_argument("desc"); p.add_argument("--claims")
     p.add_argument("--no-qc", action="store_true"); p.add_argument("--depends")
+    p.add_argument("--qc", action="store_true", help="force review even for types that skip it by default")
     p.add_argument("--type", default="feature", help=",".join(TASK_TYPES))
     p.add_argument("--areas", help="comma-separated areas, e.g. notifications,database")
     p.add_argument("--title", help="short title for history/commits (default: first line of desc)")

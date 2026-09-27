@@ -34,8 +34,24 @@ Code and docs go in separate commits (`feat(T024): ...`, `docs(T024): ...`). The
 too. The integrator then deterministically folds the fragment into `CHANGELOG.md` (under
 `## Unreleased`), appends one line to the history index (JSONL: task, title, type, areas, claims,
 commits, mergedAt), and commits that as `chore(<ID>): ...`. Workers may not edit the changelog or
-history directly. Confirmed design decisions from discussion become `--type decision` tasks that
-go through the same pipeline.
+history directly. Confirmed design decisions from discussion become `--type decision` tasks, and
+confirmed "maybe later" approaches become `--type idea` tasks (IDEAS.md, no review by default).
+
+Docs requirements are split: **required by type** (decision -> design docs/ADR, idea -> IDEAS,
+setup -> README, roadmap -> ROADMAP) is in the brief; everything else is the **worker's judgment**
+(it has seen the actual change), challenged by the reviewer. The orchestrator never predicts docs.
+A diff touching only `documentation.docs_paths` (path patterns, not extensions) skips build checks.
+The history record's `docs` field comes from the final diff.
+
+| Layer | Answers |
+|---|---|
+| code | what the system does |
+| design docs | how it works now |
+| ADR | why a major choice was made |
+| CHANGELOG | what changed |
+| IDEAS | what might be worth exploring |
+| ROADMAP | what we intend to do |
+| dispatcher task | what is being done now |
 
 ## Per-project files
 | File | Tracked? | Content |

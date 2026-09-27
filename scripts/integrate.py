@@ -2,7 +2,8 @@
 it never resolves conflicts or fixes failures; it sends the task back to NEEDS_FIX.
 
   rebase onto target -> undeclared-resource check -> fold changelog fragment +
-  append history record (one integrator commit) -> integration checks
+  append history record (one integrator commit) -> integration checks (skipped when
+  every changed file matches documentation.docs_paths)
   -> fast-forward merge -> remove worktree + branches
 
 Exit codes: 0 merged, 1 NEEDS_FIX, 2 not runnable, 3 merge blocked by the main checkout.
@@ -103,6 +104,9 @@ def _write_metadata(root, cfg, t):
     Returns (committed, error)."""
     wt, tid, doc = t["worktree"], t["id"], cfg["documentation"]
     commits = d.git(["log", "--reverse", "--format=%h", f"{t['target']}..HEAD"], wt).stdout.split()
+    changed = d.git(["diff", "--name-only", f"{t['target']}...HEAD"], wt).stdout.split()
+    frag_prefix = doc["fragments_dir"].rstrip("/") + "/"
+    docs = [f for f in changed if d.is_doc_path(cfg, f) and not f.startswith(frag_prefix)]
     touched, notes = [], []
 
     frag_rel = f"{doc['fragments_dir']}/{tid}.md"
@@ -118,6 +122,7 @@ def _write_metadata(root, cfg, t):
             f.write(fold_changelog(old, entries, tid))
         d.git(["rm", "-q", frag_rel], wt)
         touched.append(doc["changelog"])
+        docs.append(doc["changelog"])
 
     if doc.get("history"):
         if _ignored(wt, doc["history"]):
@@ -127,6 +132,7 @@ def _write_metadata(root, cfg, t):
             os.makedirs(os.path.dirname(hp) or wt, exist_ok=True)
             rec = {"task": tid, "title": t.get("title") or t["desc"][:80], "type": t.get("type", []),
                    "areas": t.get("areas", []), "claims": t["claims"], "commits": commits,
+                   "docs": sorted(set(docs)),
                    "mergedAt": d.now(), "target": t["target"]}
             with open(hp, "a", encoding="utf-8", newline="\n") as f:
                 f.write(json.dumps(rec) + "\n")
@@ -185,7 +191,12 @@ def run(root, tid):
         if err:
             return _fail(root, tid, err)
 
-        ok, msg = _run_checks(root, t, cfg, os.path.join(d.paths(root)["logs"], f"{tid}-integrate.log"))
+        changed = d.git(["diff", "--name-only", f"{target}...HEAD"], wt).stdout.split()
+        if changed and all(d.is_doc_path(cfg, f) for f in changed):
+            ok, msg = True, "docs-only change; build checks skipped"
+            print(f"note: {msg}")
+        else:
+            ok, msg = _run_checks(root, t, cfg, os.path.join(d.paths(root)["logs"], f"{tid}-integrate.log"))
         if not ok:
             if meta:
                 d.git(["reset", "-q", "--hard", "HEAD~1"], wt)  # hand the worker back its own commits only

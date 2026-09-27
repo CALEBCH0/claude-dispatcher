@@ -19,12 +19,14 @@ Always check:
 - **Regression risk**: callers, data/schema compatibility, behaviour changes elsewhere.
 - **Project gotchas**: read the project's CLAUDE.md and check the change against it.
 
-- **Documentation**: the task brief's docs policy applies. Flag as MAJOR: a user-visible change
-  without a changelog fragment, an architecture/data-model/API change that leaves the design
-  docs stale or wrong, docs that describe something the code doesn't do, or edits to the
-  changelog file itself instead of a fragment. Flag doc noise for trivial changes as MINOR.
-  For a `decision` task, check the docs capture the decision, the reason, and rejected alternatives,
-  and that no code changed.
+- **Documentation**: the brief lists *required* docs for the task type (missing = MAJOR) and
+  *judgment* rules for the rest. Challenge the worker's judgment where it matters: flag as MAJOR
+  a user-meaningful change without a changelog fragment, an architecture/data-model/API/invariant
+  change that leaves the design docs stale, docs that contradict the code, or direct edits to the
+  changelog/history files. Flag doc noise for trivial changes, and history-of-discussion prose in
+  design docs (they describe current truth), as MINOR.
+  For a `decision` task: the decision, reason, and rejected alternatives are captured, an ADR only
+  if the choice is major, and no code changed. For a `docs`/`idea` task: no code changed.
 - **Commits**: implementation and docs in separate commits; worktree clean.
 
 Also check, when relevant: architecture (new interfaces/modules), security (permissions,

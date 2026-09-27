@@ -25,11 +25,18 @@ Set up dispatcher mode for this repository. Propose, then write only after the u
    - `documentation`: `changelog` (default `CHANGELOG.md`; null to disable), `fragments_dir`
      (default `.changes`), `history` (tracked JSONL index, default `.claude/history.jsonl`; null to
      disable), `design_docs` (the project's real design/architecture docs, e.g. `CLAUDE.md`,
-     `docs/*.md`), `adr_dir` (e.g. `docs/adr`, or null for no ADRs). Check each path with
+     `docs/*.md`), `adr_dir` (e.g. `docs/ADR`, or null for no ADRs), `readme`, `ideas` (e.g.
+     `docs/IDEAS.md`), `roadmap` (if the project has one), and `docs_paths` (path patterns that are
+     pure documentation; a diff touching only these skips build checks; path-based, never `*.json`
+     or other extensions that also match code/config). Check each path with
      `git check-ignore -v`; if the history file or changelog would be ignored, propose a tracked
      location instead (e.g. `docs/history.jsonl`).
    - Design docs that several tasks may edit (CLAUDE.md, architecture docs) should also be
-     exclusive resources, one per document.
+     exclusive resources, one per document; likewise the ideas doc and ADR dir. Never make the
+     changelog a resource (only the integrator writes it).
+   - Recommended minimal doc set: README, CHANGELOG (created on first fragment), design docs
+     (reuse what exists, e.g. CLAUDE.md; don't create a duplicate DESIGN.md), IDEAS, ADR/. Do not
+     create missing docs during init; offer a `--type docs` task to create them.
 
 3. **Worktree setup:**
    - `.claude/settings.json`: merge in `{"worktree": {"baseRef": "head"}}` (keep existing keys).

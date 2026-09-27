@@ -14,7 +14,11 @@
     "fragments_dir": ".changes",
     "history": ".claude/history.jsonl",
     "design_docs": ["<design/architecture docs>"],
-    "adr_dir": "docs/adr"
+    "adr_dir": "docs/ADR",
+    "readme": "README.md",
+    "ideas": "docs/IDEAS.md",
+    "roadmap": null,
+    "docs_paths": ["README.md", "CHANGELOG.md", "CLAUDE.md", "docs/**", ".changes/**"]
   },
   "exclusive_resources": {
     "db_schema":    { "paths": ["<schema file>", "<migrations dir>/**"] },
