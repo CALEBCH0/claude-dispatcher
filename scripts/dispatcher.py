@@ -1,0 +1,575 @@
+#!/usr/bin/env python3
+"""Dispatcher state CLI. Stdlib only.
+
+Project config:  <repo>/.claude/dispatcher.json   (policy, may be committed)
+Runtime state:   <repo>/.claude/runtime/tasks.json (machine-local, gitignored)
+
+All state transitions go through this script so they are atomic and survive
+context compaction / session restarts.
+"""
+import argparse
+import datetime as _dt
+import fnmatch
+import json
+import os
+import subprocess
+import sys
+import time
+
+STATUSES = [
+    "QUEUED",       # waiting for locks / worker slot / dependencies
+    "RUNNING",      # worker agent implementing
+    "BLOCKED",      # worker needs a resource another task holds
+    "REVIEW",       # rebased, waiting on / under fresh-context review
+    "READY",        # passed review, in the integration queue
+    "INTEGRATING",  # integrate script running (capacity 1)
+    "NEEDS_FIX",    # conflict, failed checks, or review asked for changes
+    "INTERRUPTED",  # worker died (session ended); branch may hold partial work
+    "DONE",
+    "CANCELLED",
+]
+# Statuses that keep exclusive-resource locks. Locks are held until the change
+# is merged (DONE) so a queued task always starts from the post-merge state.
+HOLDING = {"RUNNING", "BLOCKED", "REVIEW", "READY", "INTEGRATING", "NEEDS_FIX", "INTERRUPTED"}
+TERMINAL = {"DONE", "CANCELLED"}
+
+
+# --------------------------------------------------------------------------- paths / git
+
+def git(args, cwd, check=True):
+    r = subprocess.run(["git"] + args, cwd=cwd, capture_output=True, text=True,
+                       encoding="utf-8", errors="replace")
+    if check and r.returncode != 0:
+        raise RuntimeError(f"git {' '.join(args)} failed in {cwd}:\n{r.stderr.strip()}")
+    return r
+
+
+def main_root(start=None):
+    """Root of the main checkout, even when called from inside a worktree."""
+    start = start or os.environ.get("CLAUDE_PROJECT_DIR") or os.getcwd()
+    r = git(["rev-parse", "--path-format=absolute", "--git-common-dir"], start, check=False)
+    if r.returncode != 0:
+        raise SystemExit(f"error: {start} is not inside a git repository")
+    return os.path.normpath(os.path.dirname(r.stdout.strip()))
+
+
+def paths(root):
+    rt = os.path.join(root, ".claude", "runtime")
+    return {
+        "config": os.path.join(root, ".claude", "dispatcher.json"),
+        "runtime": rt,
+        "tasks": os.path.join(rt, "tasks.json"),
+        "lock": os.path.join(rt, "tasks.lock"),
+        "logs": os.path.join(rt, "logs"),
+    }
+
+
+def now():
+    return _dt.datetime.now().isoformat(timespec="seconds")
+
+
+# --------------------------------------------------------------------------- state
+
+def load_config(root):
+    p = paths(root)["config"]
+    if not os.path.exists(p):
+        raise SystemExit(f"error: no dispatcher config at {p} (run /dispatcher:init)")
+    with open(p, encoding="utf-8") as f:
+        cfg = json.load(f)
+    cfg.setdefault("max_workers", 4)
+    cfg.setdefault("target_branch", "current")
+    cfg.setdefault("commands", {})
+    cfg.setdefault("exclusive_resources", {})
+    return cfg
+
+
+class State:
+    """Context manager: lock, load, (mutate), atomically save."""
+
+    def __init__(self, root, write=True):
+        self.root, self.write = root, write
+        self.p = paths(root)
+
+    def __enter__(self):
+        os.makedirs(self.p["runtime"], exist_ok=True)
+        if self.write:
+            self._lock()
+        if os.path.exists(self.p["tasks"]):
+            with open(self.p["tasks"], encoding="utf-8") as f:
+                self.data = json.load(f)
+        else:
+            self.data = {"next_id": 1, "tasks": {}}
+        return self
+
+    def __exit__(self, exc_type, *_):
+        try:
+            if self.write and exc_type is None:
+                tmp = self.p["tasks"] + ".tmp"
+                with open(tmp, "w", encoding="utf-8") as f:
+                    json.dump(self.data, f, indent=2)
+                os.replace(tmp, self.p["tasks"])
+        finally:
+            if self.write:
+                try:
+                    os.remove(self.p["lock"])
+                except FileNotFoundError:
+                    pass
+
+    def _lock(self):
+        deadline = time.time() + 15
+        while True:
+            try:
+                fd = os.open(self.p["lock"], os.O_CREAT | os.O_EXCL | os.O_WRONLY)
+                os.write(fd, str(os.getpid()).encode())
+                os.close(fd)
+                return
+            except FileExistsError:
+                try:
+                    if time.time() - os.path.getmtime(self.p["lock"]) > 60:
+                        os.remove(self.p["lock"])  # stale lock from a killed process
+                        continue
+                except FileNotFoundError:
+                    continue
+                if time.time() > deadline:
+                    raise SystemExit("error: tasks.json is locked by another dispatcher process")
+                time.sleep(0.2)
+
+    @property
+    def tasks(self):
+        return self.data["tasks"]
+
+    def get(self, tid):
+        tid = tid.upper()
+        if tid not in self.tasks:
+            raise SystemExit(f"error: unknown task {tid}")
+        return self.tasks[tid]
+
+
+def note(task, text):
+    task.setdefault("notes", []).append(f"{now()} {text}")
+    task["updated"] = now()
+
+
+def set_status(task, status, why=None):
+    if status not in STATUSES:
+        raise SystemExit(f"error: bad status {status}")
+    old = task["status"]
+    task["status"] = status
+    note(task, f"{old} -> {status}" + (f": {why}" if why else ""))
+
+
+# --------------------------------------------------------------------------- resources
+
+def match_path(path, pattern):
+    path = path.replace("\\", "/")
+    if fnmatch.fnmatch(path, pattern):
+        return True
+    if "/" not in pattern and fnmatch.fnmatch(path.rsplit("/", 1)[-1], pattern):
+        return True
+    return pattern.startswith("**/") and fnmatch.fnmatch(path, pattern[3:])
+
+
+def resources_for(cfg, files):
+    hit = {}
+    for name, res in cfg["exclusive_resources"].items():
+        for f in files:
+            if any(match_path(f, pat) for pat in res.get("paths", [])):
+                hit.setdefault(name, []).append(f)
+    return hit
+
+
+def holders(st, resource, exclude=None):
+    return [t["id"] for t in st.tasks.values()
+            if t["id"] != exclude and t["status"] in HOLDING and resource in t["claims"]]
+
+
+def capacity(cfg, resource):
+    return int(cfg["exclusive_resources"].get(resource, {}).get("capacity", 1))
+
+
+def blockers(st, cfg, task):
+    """Reasons the task cannot start right now (empty list = can start)."""
+    why = []
+    for dep in task.get("depends_on", []):
+        d = st.tasks.get(dep)
+        if not d or d["status"] != "DONE":
+            why.append(f"depends on {dep} ({d['status'] if d else 'missing'})")
+    for res in task["claims"]:
+        h = holders(st, res, exclude=task["id"])
+        if len(h) >= capacity(cfg, res):
+            why.append(f"{res} held by {', '.join(h)}")
+    running = [t for t in st.tasks.values() if t["status"] == "RUNNING"]
+    if len(running) >= cfg["max_workers"]:
+        why.append(f"max_workers ({cfg['max_workers']}) reached")
+    return why
+
+
+def resolve_target(root, cfg):
+    tb = cfg["target_branch"]
+    if tb == "current":
+        tb = git(["rev-parse", "--abbrev-ref", "HEAD"], root).stdout.strip()
+        if tb == "HEAD":
+            raise SystemExit("error: main checkout is on a detached HEAD; check out a branch first")
+    return tb
+
+
+def main_dirty(root):
+    return [l for l in git(["status", "--porcelain"], root).stdout.splitlines() if l.strip()]
+
+
+# --------------------------------------------------------------------------- commands
+
+def cmd_new(a, root):
+    cfg = load_config(root)
+    claims = [c.strip() for c in (a.claims or "").split(",") if c.strip()]
+    unknown = [c for c in claims if c not in cfg["exclusive_resources"]]
+    if unknown:
+        raise SystemExit(f"error: unknown resources {unknown}; known: {list(cfg['exclusive_resources'])}")
+    with State(root) as st:
+        tid = f"T{st.data['next_id']:03d}"
+        st.data["next_id"] += 1
+        st.tasks[tid] = {
+            "id": tid, "desc": a.desc, "status": "QUEUED", "claims": claims,
+            "qc": not a.no_qc, "depends_on": [d.upper() for d in (a.depends or "").split(",") if d],
+            "target": None, "base_commit": None, "branch": f"dispatch/{tid}",
+            "worktree": None, "agent": None, "reviewer": None, "orig_branch": None,
+            "resume": False, "created": now(), "updated": now(), "notes": [],
+        }
+        print(f"{tid} created (QUEUED) claims={claims or '-'} qc={'yes' if not a.no_qc else 'no'}")
+
+
+def cmd_start(a, root):
+    cfg = load_config(root)
+    with State(root) as st:
+        t = st.get(a.id)
+        if t["status"] not in ("QUEUED", "INTERRUPTED", "NEEDS_FIX", "BLOCKED"):
+            raise SystemExit(f"error: {t['id']} is {t['status']}, cannot start")
+        why = blockers(st, cfg, t) if t["status"] == "QUEUED" else []
+        if why:
+            print(f"WAIT {t['id']}: " + "; ".join(why))
+            return
+        target = resolve_target(root, cfg)
+        if t["status"] == "QUEUED":
+            t["target"] = target
+            t["base_commit"] = git(["rev-parse", target], root).stdout.strip()
+        set_status(t, "RUNNING")
+        print(f"OK {t['id']} RUNNING target={t['target']} base={t['base_commit'][:10]}")
+        dirty = main_dirty(root)
+        if dirty:
+            print(f"WARNING: main checkout has {len(dirty)} uncommitted change(s); "
+                  "the worker starts from the last commit and will NOT see them.")
+
+
+def cmd_brief(a, root):
+    cfg = load_config(root)
+    with State(root, write=False) as st:
+        t = st.get(a.id)
+    res = cfg["exclusive_resources"]
+    others = {k: v for k, v in res.items() if k not in t["claims"] and v.get("paths")}
+    L = [f"# Dispatcher task {t['id']}", "", "## Task", t["desc"], "", "## Setup (do this first)"]
+    if t.get("resume"):
+        L.append(f"This task already has work on branch `{t['branch']}`. Run:\n"
+                 f"    git checkout {t['branch']}\nthen review `git log {t['base_commit'][:10]}..HEAD` "
+                 "to see what was already done before continuing.")
+    else:
+        L.append(f"Put your worktree on the task branch at the correct base commit. Run:\n"
+                 f"    git checkout -B {t['branch']} {t['base_commit']}")
+    L.append("Report the branch name Claude Code originally created for this worktree as ORIG_BRANCH.")
+    L += ["", f"Target branch: `{t['target']}` (never commit to it or touch the main checkout)", "",
+          "## Exclusive resources you hold"]
+    L += [f"- {c}: {', '.join(res[c].get('paths', [])) or res[c].get('note', '(non-file resource)')}"
+          for c in t["claims"]] or ["- (none)"]
+    L += ["", "## Exclusive resources you do NOT hold (do not modify these paths)"]
+    L += [f"- {k}: {', '.join(v['paths'])}" for k, v in others.items()] or ["- (none)"]
+    L += ["If the task turns out to need one of these, stop and report `STATUS: BLOCKED` with "
+          "`NEEDS: <resource>` instead of editing it.", "", "## Validation budget"]
+    wc = cfg["commands"].get("worker_check", [])
+    if wc:
+        L.append("Run only these checks (plus narrowly targeted tests for code you changed):")
+        L += [f"- in `{c.get('cwd', '.')}`: `{cmd_for_os(c)}`" for c in wc]
+    L.append("Do NOT run full builds, full test suites, lint-all, device/emulator tests, or release builds. "
+             "The integrator does that.")
+    if t.get("notes"):
+        fixes = [n for n in t["notes"] if "FIX:" in n]
+        if fixes:
+            L += ["", "## Fix requests from earlier rounds"] + [f"- {n}" for n in fixes[-5:]]
+    print("\n".join(L))
+
+
+def cmd_for_os(c):
+    return c.get("run_windows", c["run"]) if os.name == "nt" else c["run"]
+
+
+def cmd_set(a, root):
+    with State(root) as st:
+        t = st.get(a.id)
+        for kv in a.pairs:
+            if "=" not in kv:
+                raise SystemExit(f"error: expected key=value, got {kv}")
+            k, v = kv.split("=", 1)
+            if k == "status":
+                set_status(t, v.upper())
+            elif k == "note":
+                note(t, v)
+            elif k == "fix":
+                note(t, "FIX: " + v)
+            elif k in ("agent", "reviewer", "branch", "worktree", "orig_branch"):
+                t[k] = os.path.normpath(v) if k == "worktree" and v else (v or None)
+                note(t, f"{k}={v}")
+            elif k == "resume":
+                t["resume"] = v.lower() in ("1", "true", "yes")
+            else:
+                raise SystemExit(f"error: cannot set {k}")
+        print(f"{t['id']} {t['status']}")
+
+
+def cmd_claim(a, root):
+    cfg = load_config(root)
+    with State(root) as st:
+        t = st.get(a.id)
+        if a.resource not in cfg["exclusive_resources"]:
+            raise SystemExit(f"error: unknown resource {a.resource}")
+        if a.resource in t["claims"]:
+            print(f"OK {t['id']} already holds {a.resource}")
+            return
+        h = holders(st, a.resource, exclude=t["id"])
+        if len(h) >= capacity(cfg, a.resource):
+            if t["status"] == "RUNNING":
+                set_status(t, "BLOCKED", f"needs {a.resource} (held by {', '.join(h)})")
+            t["waiting_for"] = a.resource
+            print(f"WAIT {t['id']}: {a.resource} held by {', '.join(h)} -> BLOCKED")
+            return
+        t["claims"].append(a.resource)
+        t.pop("waiting_for", None)
+        note(t, f"claimed {a.resource}")
+        if t["status"] == "BLOCKED":
+            set_status(t, "RUNNING", f"got {a.resource}")
+        print(f"OK {t['id']} now holds {a.resource}")
+
+
+def cmd_rebase(a, root):
+    """Rebase a finished worker branch onto the current target (run before review)."""
+    with State(root) as st:
+        t = st.get(a.id)
+        ok, msg = rebase_task(root, t)
+        if not ok:
+            set_status(t, "NEEDS_FIX", msg)
+            note(t, "FIX: " + msg)
+        print(("OK " if ok else "CONFLICT ") + f"{t['id']}: {msg}")
+
+
+def rebase_task(root, t):
+    wt = t.get("worktree")
+    if not wt or not os.path.isdir(wt):
+        return False, "worktree missing"
+    dirty = [l for l in git(["status", "--porcelain"], wt).stdout.splitlines() if l.strip()]
+    if dirty:
+        return False, f"worktree has {len(dirty)} uncommitted change(s); worker must commit everything"
+    cur = git(["rev-parse", "--abbrev-ref", "HEAD"], wt).stdout.strip()
+    if cur != t["branch"]:
+        return False, f"worktree is on {cur}, expected {t['branch']}"
+    r = git(["rebase", t["target"]], wt, check=False)
+    if r.returncode != 0:
+        files = git(["diff", "--name-only", "--diff-filter=U"], wt, check=False).stdout.split()
+        git(["rebase", "--abort"], wt, check=False)
+        return False, f"rebase onto {t['target']} conflicts in: {', '.join(files) or '(see git)'}"
+    return True, f"rebased onto {t['target']}"
+
+
+def cmd_resources(a, root):
+    cfg = load_config(root)
+    for res, files in resources_for(cfg, a.files).items():
+        print(f"{res}: {', '.join(files)}")
+
+
+def undeclared(root, cfg, t, ref):
+    files = git(["diff", "--name-only", f"{t['target']}...{ref}"], root).stdout.split()
+    return {r: f for r, f in resources_for(cfg, files).items() if r not in t["claims"]}
+
+
+def cmd_check_diff(a, root):
+    cfg = load_config(root)
+    with State(root, write=False) as st:
+        t = st.get(a.id)
+    bad = undeclared(root, cfg, t, t["branch"])
+    if bad:
+        for r, f in bad.items():
+            print(f"UNDECLARED {r}: {', '.join(f)}")
+        sys.exit(1)
+    print("OK no undeclared exclusive resources")
+
+
+def branch_exists(root, b):
+    return git(["rev-parse", "--verify", "--quiet", f"refs/heads/{b}"], root, check=False).returncode == 0
+
+
+def merged(root, branch, target):
+    return (branch_exists(root, branch) and branch_exists(root, target)
+            and git(["merge-base", "--is-ancestor", branch, target], root, check=False).returncode == 0)
+
+
+def cmd_reconcile(a, root):
+    """Repair state after a restart. Background agents never survive the session that spawned them."""
+    fresh_process = a.source in ("startup", "resume")
+    out = []
+    with State(root) as st:
+        for t in st.tasks.values():
+            if t["status"] in TERMINAL or t["status"] == "QUEUED":
+                continue
+            has_commits = (t.get("base_commit") and branch_exists(root, t["branch"]) and
+                           git(["rev-list", "--count", f"{t['base_commit']}..{t['branch']}"], root,
+                               check=False).stdout.strip() not in ("", "0"))
+            if t["status"] in ("READY", "INTEGRATING", "REVIEW") and t.get("target") and \
+                    has_commits and merged(root, t["branch"], t["target"]):
+                set_status(t, "DONE", "branch already merged into target")
+                out.append(f"{t['id']}: already merged -> DONE")
+                continue
+            if fresh_process:
+                if t["status"] == "RUNNING":
+                    set_status(t, "INTERRUPTED", "session ended while worker was running")
+                    t["agent"] = None
+                elif t["status"] == "INTEGRATING":
+                    set_status(t, "READY", "integrate script died with the session")
+                elif t["status"] == "REVIEW" and t.get("reviewer"):
+                    t["reviewer"] = None
+                    note(t, "reviewer lost with the session; needs a new review")
+                elif t["status"] in ("BLOCKED", "NEEDS_FIX"):
+                    t["agent"] = None
+            wt = t.get("worktree")
+            if wt and not os.path.isdir(wt):
+                note(t, "worktree missing on disk")
+                t["worktree"] = None
+            out.append(f"{t['id']}: {t['status']}"
+                       f" worktree={'yes' if t.get('worktree') else 'no'}"
+                       f" commits={'yes' if has_commits else 'no'}")
+    print("\n".join(out) if out else "nothing to reconcile")
+
+
+def cmd_salvage(a, root):
+    """Commit any WIP in a dead worker's worktree and remove the worktree, keeping the branch,
+    so a fresh worker can `git checkout` the branch in its own worktree."""
+    with State(root) as st:
+        t = st.get(a.id)
+        wt = t.get("worktree")
+        if wt and os.path.isdir(wt):
+            cur = git(["rev-parse", "--abbrev-ref", "HEAD"], wt).stdout.strip()
+            if cur != t["branch"]:
+                raise SystemExit(f"error: worktree is on {cur}, not {t['branch']}; fix manually")
+            if main_dirty(wt):
+                git(["add", "-A"], wt)
+                git(["commit", "-m", f"WIP {t['id']} (salvaged by dispatcher)"], wt)
+                note(t, "salvaged uncommitted WIP into a commit")
+            git(["worktree", "unlock", wt], root, check=False)
+            r = git(["worktree", "remove", "--force", wt], root, check=False)
+            if r.returncode != 0:
+                raise SystemExit(f"error: could not remove worktree {wt}: {r.stderr.strip()}")
+            t["worktree"] = None
+        if not branch_exists(root, t["branch"]):
+            t["resume"] = False
+            print(f"{t['id']}: no branch; a new worker will start from scratch")
+        else:
+            t["resume"] = True
+            print(f"{t['id']}: branch {t['branch']} kept; next worker resumes it")
+        t["agent"] = None
+
+
+def cmd_next(a, root):
+    cfg = load_config(root)
+    with State(root, write=False) as st:
+        ts = sorted(st.tasks.values(), key=lambda t: t["id"])
+        integrating = [t for t in ts if t["status"] == "INTEGRATING"]
+        lines = []
+        for t in ts:
+            s = t["status"]
+            if s == "QUEUED":
+                why = blockers(st, cfg, t)
+                lines.append(f"START {t['id']}" if not why else f"wait  {t['id']}: {'; '.join(why)}")
+            elif s == "BLOCKED" and t.get("waiting_for"):
+                h = holders(st, t["waiting_for"], exclude=t["id"])
+                if len(h) < capacity(cfg, t["waiting_for"]):
+                    lines.append(f"CLAIM {t['id']} {t['waiting_for']} (now free; then resume worker)")
+            elif s == "REVIEW" and not t.get("reviewer"):
+                lines.append(f"REVIEW {t['id']} (spawn reviewer)")
+            elif s == "READY" and not integrating:
+                lines.append(f"INTEGRATE {t['id']}")
+                integrating = [t]  # only one at a time
+            elif s in ("NEEDS_FIX", "INTERRUPTED") and not t.get("agent"):
+                lines.append(f"RESUME {t['id']} ({s}; salvage if a worktree remains, then new worker)")
+    print("\n".join(lines) if lines else "nothing to do")
+
+
+def cmd_status(a, root):
+    cfg = load_config(root)
+    with State(root, write=False) as st:
+        ts = sorted(st.tasks.values(), key=lambda t: t["id"])
+    if a.json:
+        print(json.dumps(ts, indent=2))
+        return
+    active = [t for t in ts if t["status"] not in TERMINAL or a.all]
+    if not active:
+        print("no active tasks")
+    for t in active:
+        extra = f" waiting_for={t['waiting_for']}" if t.get("waiting_for") else ""
+        last = t["notes"][-1].split(" ", 1)[1] if t.get("notes") else ""
+        print(f"{t['id']} {t['status']:<11} [{','.join(t['claims']) or '-'}]{extra} {t['desc'][:70]}")
+        if last:
+            print(f"      last: {last[:110]}")
+    held = {r: holders(st, r) for r in cfg["exclusive_resources"]}
+    print("locks: " + (", ".join(f"{r}={'/'.join(h)}" for r, h in held.items() if h) or "none"))
+    print("resources: " + ", ".join(cfg["exclusive_resources"]))
+
+
+def cmd_cleanup(a, root):
+    with State(root) as st:
+        for t in st.tasks.values():
+            if t["status"] not in TERMINAL:
+                continue
+            wt = t.get("worktree")
+            if wt and os.path.isdir(wt):
+                git(["worktree", "unlock", wt], root, check=False)
+                r = git(["worktree", "remove", "--force", wt], root, check=False)
+                print(f"{t['id']}: remove worktree {'ok' if r.returncode == 0 else 'FAILED ' + r.stderr.strip()}")
+                if r.returncode == 0:
+                    t["worktree"] = None
+            for b in (t["branch"], t.get("orig_branch")):
+                if b and branch_exists(root, b) and (t["status"] == "CANCELLED" or merged(root, b, t["target"])):
+                    git(["branch", "-D", b], root, check=False)
+    git(["worktree", "prune"], root, check=False)
+    print("cleanup done")
+
+
+def cmd_integrate(a, root):
+    sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+    import integrate
+    sys.exit(integrate.run(root, a.id.upper()))
+
+
+def main():
+    ap = argparse.ArgumentParser(prog="dispatcher")
+    ap.add_argument("--root", help="repo root (default: main checkout of cwd)")
+    sp = ap.add_subparsers(dest="cmd", required=True)
+
+    p = sp.add_parser("new"); p.add_argument("desc"); p.add_argument("--claims")
+    p.add_argument("--no-qc", action="store_true"); p.add_argument("--depends")
+    for name in ("start", "brief", "rebase", "check-diff", "salvage", "integrate"):
+        sp.add_parser(name).add_argument("id")
+    p = sp.add_parser("set"); p.add_argument("id"); p.add_argument("pairs", nargs="+")
+    p = sp.add_parser("claim"); p.add_argument("id"); p.add_argument("resource")
+    p = sp.add_parser("resources"); p.add_argument("files", nargs="+")
+    p = sp.add_parser("reconcile"); p.add_argument("--source", default="manual",
+                                                    choices=["startup", "resume", "manual"])
+    sp.add_parser("next")
+    p = sp.add_parser("status"); p.add_argument("--json", action="store_true"); p.add_argument("--all", action="store_true")
+    sp.add_parser("cleanup")
+
+    a = ap.parse_args()
+    root = os.path.normpath(a.root) if a.root else main_root()
+    handler = globals()["cmd_" + a.cmd.replace("-", "_")]
+    try:
+        handler(a, root)
+    except RuntimeError as e:
+        raise SystemExit(f"error: {e}")
+
+
+if __name__ == "__main__":
+    main()

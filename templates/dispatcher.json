@@ -1,0 +1,17 @@
+{
+  "target_branch": "current",
+  "max_workers": 4,
+  "commands": {
+    "worker_check": [
+      { "cwd": ".", "run": "<fast compile/typecheck>", "run_windows": "<windows form, optional>" }
+    ],
+    "integration_check": [
+      { "cwd": ".", "run": "<full build + unit tests>", "timeout": 1800 }
+    ]
+  },
+  "exclusive_resources": {
+    "db_schema":    { "paths": ["<schema file>", "<migrations dir>/**"] },
+    "build_config": { "paths": ["<build files>", "<dependency lockfiles>"] },
+    "device":       { "capacity": 1, "note": "physical device / emulator" }
+  }
+}

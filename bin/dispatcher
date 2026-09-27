@@ -1,0 +1,3 @@
+#!/usr/bin/env bash
+# Thin wrapper so the Bash tool can run `dispatcher <cmd>` while the plugin is enabled.
+exec python "$(dirname "$0")/../scripts/dispatcher.py" "$@"
