@@ -233,11 +233,9 @@ def run(root, tid):
 
     # Merged. Clean up; failures here don't undo the merge.
     cleanup = []
-    d.git(["worktree", "unlock", wt], root, check=False)
-    r = d.git(["worktree", "remove", "--force", wt], root, check=False)
-    wt_gone = r.returncode == 0
+    wt_gone, err = d.remove_worktree(root, wt)
     if not wt_gone:
-        cleanup.append(f"worktree remove failed ({r.stderr.strip()[:120]}); run `dispatcher cleanup` later")
+        cleanup.append(f"worktree remove failed ({err}); run `dispatcher cleanup` later")
     if wt_gone:
         for b in (branch, t.get("orig_branch")):
             if b and d.merged(root, b, target):

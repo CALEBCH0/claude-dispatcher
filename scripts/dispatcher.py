@@ -487,6 +487,30 @@ def cmd_check_diff(a, root):
     print("OK no undeclared exclusive resources")
 
 
+def remove_worktree(root, wt):
+    """git worktree remove, falling back to a long-path-safe delete: Gradle/npm build output
+    inside a worktree often exceeds Windows MAX_PATH, which makes git's own removal fail."""
+    git(["worktree", "unlock", wt], root, check=False)
+    r = git(["worktree", "remove", "--force", wt], root, check=False)
+    if r.returncode != 0 and os.path.isdir(wt):
+        import shutil
+        import stat
+
+        def _chmod_retry(func, path, _exc):
+            os.chmod(path, stat.S_IWRITE)
+            func(path)
+        target = wt
+        if os.name == "nt":
+            target = "\\\\?\\" + os.path.abspath(wt).replace("/", "\\")
+        try:
+            shutil.rmtree(target, onexc=_chmod_retry) if sys.version_info >= (3, 12) \
+                else shutil.rmtree(target, onerror=_chmod_retry)
+        except OSError as e:
+            return False, f"{r.stderr.strip()[:120]} / delete failed: {e}"
+    git(["worktree", "prune"], root, check=False)
+    return not os.path.isdir(wt), ""
+
+
 def branch_exists(root, b):
     return git(["rev-parse", "--verify", "--quiet", f"refs/heads/{b}"], root, check=False).returncode == 0
 
@@ -547,10 +571,9 @@ def cmd_salvage(a, root):
                 git(["add", "-A"], wt)
                 git(["commit", "-m", f"WIP {t['id']} (salvaged by dispatcher)"], wt)
                 note(t, "salvaged uncommitted WIP into a commit")
-            git(["worktree", "unlock", wt], root, check=False)
-            r = git(["worktree", "remove", "--force", wt], root, check=False)
-            if r.returncode != 0:
-                raise SystemExit(f"error: could not remove worktree {wt}: {r.stderr.strip()}")
+            ok, err = remove_worktree(root, wt)
+            if not ok:
+                raise SystemExit(f"error: could not remove worktree {wt}: {err}")
             t["worktree"] = None
         if not branch_exists(root, t["branch"]):
             t["resume"] = False
@@ -614,11 +637,12 @@ def cmd_cleanup(a, root):
                 continue
             wt = t.get("worktree")
             if wt and os.path.isdir(wt):
-                git(["worktree", "unlock", wt], root, check=False)
-                r = git(["worktree", "remove", "--force", wt], root, check=False)
-                print(f"{t['id']}: remove worktree {'ok' if r.returncode == 0 else 'FAILED ' + r.stderr.strip()}")
-                if r.returncode == 0:
+                ok, err = remove_worktree(root, wt)
+                print(f"{t['id']}: remove worktree {'ok' if ok else 'FAILED ' + err}")
+                if ok:
                     t["worktree"] = None
+            elif wt:
+                t["worktree"] = None
             for b in (t["branch"], t.get("orig_branch")):
                 if b and branch_exists(root, b) and (t["status"] == "CANCELLED" or merged(root, b, t["target"])):
                     git(["branch", "-D", b], root, check=False)
