@@ -20,6 +20,7 @@ YOU -> ORCHESTRATOR (main session, dispatch only)
 | `scripts/integrate.py` | The integrator. Never resolves conflicts or fixes failures; sends the task back to `NEEDS_FIX`. |
 | `agents/worker.md` | `isolation: worktree`, `background: true`, no Agent tool. |
 | `agents/reviewer.md` | Read-only, fresh-context QC. PASS / REVISE / BLOCK. |
+| `agents/researcher.md` | Read-only background code search (Sonnet). The orchestrator delegates any lookup beyond one known Read/Grep, so it stays free while research runs. Resumable for follow-ups. |
 | `skills/init`, `status`, `recover` | `/dispatcher:init`, `/dispatcher:status`, `/dispatcher:recover`. |
 
 ## Task lifecycle

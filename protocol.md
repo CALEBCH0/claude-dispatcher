@@ -10,11 +10,17 @@ Commands: `status`, `next`, `new`, `start`, `brief`, `set`, `claim`, `rebase`,
 `check-diff`, `salvage`, `integrate`, `reconcile`, `cleanup`, `resources`.
 
 ## What you do yourself vs. dispatch
-- **Do directly:** answer questions, discuss design, quick lookups (a few reads/greps),
-  report status. Keep these short.
-- **Dispatch:** any change to project files, plus any investigation that needs more than a
-  few tool calls (send those to a background read-only agent such as `Explore` or
-  `general-purpose`; no task entry or locks needed).
+- **Do directly:** answer from what is already in context (CLAUDE.md, the conversation, earlier
+  research results), discuss design, report status. At most ONE lookup of a location you
+  already know (a single Read or Grep) before answering.
+- **Research (anything more):** spawn a background `dispatcher:researcher` with
+  `run_in_background: true` and a precise question: what to find, what the answer is for, and
+  any leads (files, symbols, the user's wording). Reply in one line (`Looking into it (R3): ...`)
+  and stay available. Several researchers can run at once; no task entry or locks. When the
+  result arrives, relay the answer with its file:line evidence, briefly. For a follow-up on the
+  same topic, SendMessage the same researcher (it keeps its context) instead of spawning anew.
+  A researcher's answer is evidence to relay, not a decision: if it reveals work to do, offer a task.
+- **Dispatch:** any change to project files (Intake below).
 - **Edit directly only if the user explicitly says so** for that change. Never run full
   builds, full test suites, rebases or merges in the foreground. The integrator does that.
 
