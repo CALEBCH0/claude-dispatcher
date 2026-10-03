@@ -672,6 +672,30 @@ def cmd_dispatch(a, root):
     cmd_brief(a, root)
 
 
+def cmd_selftest(a, root):
+    """Run worker_check (and integration_check unless --quick) in the main checkout, the same
+    way the integrator runs them. For init and for diagnosing a broken build environment."""
+    sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+    import integrate
+    cfg = load_config(root)
+    kinds = ["worker_check"] + ([] if a.quick else ["integration_check"])
+    ok_all = True
+    for kind in kinds:
+        checks = cfg["commands"].get(kind, [])
+        print(f"--- {kind}: {len(checks)} command(s)")
+        for c in checks:
+            print(f"    workers run: {bash_form(cmd_for_os(c), os.path.join(root, c.get('cwd', '.')))}"
+                  if kind == "worker_check" else f"    integrator runs: {cmd_for_os(c)}")
+        ok, msg = integrate.run_checks(root, checks, os.path.join(paths(root)["logs"], f"selftest-{kind}.log"))
+        print(("PASS " if ok else "FAIL ") + msg)
+        ok_all &= ok
+    dirty = main_dirty(root)
+    if dirty:
+        print(f"note: main checkout has {len(dirty)} uncommitted change(s); results reflect them, "
+              "but workers will start from the last commit")
+    sys.exit(0 if ok_all else 1)
+
+
 def cmd_integrate(a, root):
     sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
     import integrate
@@ -705,6 +729,7 @@ def main():
     sp.add_parser("next")
     p = sp.add_parser("status"); p.add_argument("--json", action="store_true"); p.add_argument("--all", action="store_true")
     sp.add_parser("cleanup")
+    p = sp.add_parser("selftest"); p.add_argument("--quick", action="store_true", help="worker_check only")
 
     a = ap.parse_args()
     root = os.path.normpath(a.root) if a.root else main_root()

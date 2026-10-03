@@ -6,10 +6,30 @@ disable-model-invocation: true
 
 Set up dispatcher mode for this repository. Propose, then write only after the user confirms.
 
+To check whether a path is ignored, use `git check-ignore -q <path>` and its exit code
+(0 = ignored, 1 = not ignored). `-v` also prints paths matched by a `!` re-include rule, so its
+output alone does not mean "ignored".
+
+0. **Already initialized?** If `.claude/dispatcher.json` exists, this is an UPDATE, not a fresh
+   setup: read the existing config, keep everything the user tuned (resources, commands, doc
+   paths), and propose only additions/corrections (new resources for paths that now exist,
+   stale paths that no longer exist, missing keys from the template) as a diff of the JSON.
+   Never regenerate it from the template. Leave `.claude/runtime/` (task state) untouched; if
+   `dispatcher status` shows active tasks, warn that resource renames affect their claims.
+   Then skip to step 5 (re-check) and step 6.
+
 1. **Inspect the repo.** Find the main checkout root (`git rev-parse --show-toplevel`), current
    branch, whether the tree is clean, the build system(s) and where they live (Gradle,
    npm/pnpm, Python, CMake, Cargo, Go...), and existing test/typecheck/lint commands. Read
    CLAUDE.md if present.
+
+   **CLAUDE.md conflicts:** look for instructions that contradict dispatcher mode: telling the
+   main session to implement directly, to delegate to specific subagents (check that any named
+   agents exist in `.claude/agents/` or a plugin), to commit/push/merge on its own, or a workflow
+   section describing a different orchestration scheme. Also note obviously stale facts you
+   happen to confirm (e.g. a DB version that disagrees with the code). Don't edit CLAUDE.md
+   during init; list the conflicts and offer a `--type docs` task to fix them once dispatcher
+   mode is on (the orchestrator will see both sets of instructions until then).
 
 2. **Draft `.claude/dispatcher.json`** from `${CLAUDE_PLUGIN_ROOT}/templates/dispatcher.json`:
    - `commands.worker_check`: the fastest meaningful check (compile/typecheck of the main module).
@@ -29,7 +49,7 @@ Set up dispatcher mode for this repository. Propose, then write only after the u
      `docs/IDEAS.md`), `roadmap` (if the project has one), and `docs_paths` (path patterns that are
      pure documentation; a diff touching only these skips build checks; path-based, never `*.json`
      or other extensions that also match code/config). Check each path with
-     `git check-ignore -v`; if the history file or changelog would be ignored, propose a tracked
+     `git check-ignore -q`; if the history file or changelog would be ignored, propose a tracked
      location instead (e.g. `docs/history.jsonl`).
    - Design docs that several tasks may edit (CLAUDE.md, architecture docs) should also be
      exclusive resources, one per document; likewise the ideas doc and ADR dir. Never make the
@@ -41,18 +61,33 @@ Set up dispatcher mode for this repository. Propose, then write only after the u
 3. **Worktree setup:**
    - `.claude/settings.json`: merge in `{"worktree": {"baseRef": "head"}}` (keep existing keys).
    - `.worktreeinclude` at the repo root: gitignored files that builds need in a fresh checkout
-     (e.g. `local.properties`, `gradle.properties` if ignored, `.env`). Check each candidate
-     with `git check-ignore -v <file>`; only ignored files are copied.
+     (e.g. `local.properties`, `.env`). Check each candidate with `git check-ignore -q <file>`;
+     only ignored files are copied (tracked files are already in every worktree).
 
 4. **Gitignore:** ensure `.claude/runtime/` and `.claude/worktrees/` are ignored. Then check
-   whether `.claude/dispatcher.json` itself is ignored (`git check-ignore -v .claude/dispatcher.json`).
-   If it is, tell the user which rule ignores it and offer the minimal change to commit it; do
-   not change broad ignore rules without their OK.
+   whether `.claude/dispatcher.json` itself is ignored (`git check-ignore -q`; `-v` shows which
+   rule). If it is, tell the user which rule ignores it and offer the minimal change to commit
+   it. A directory rule like `.claude/` must become `.claude/*` (git can't re-include a file
+   inside an excluded directory), and `!` re-include lines must come after any later rule that
+   matches (e.g. `*.json`). Do not change broad ignore rules without their OK.
 
-5. **Show the user** the proposed config (resources with their paths, commands) and the files
-   you will create/modify. After confirmation, write them, then run
-   `python "${CLAUDE_PLUGIN_ROOT}/scripts/dispatcher.py" status` to validate.
+5. **Show the user** the proposed config (resources with their paths, commands), the CLAUDE.md
+   conflicts from step 1, and the files you will create/modify. After confirmation, write them,
+   then validate:
+   - `python "${CLAUDE_PLUGIN_ROOT}/scripts/dispatcher.py" status` (config parses).
+   - `python "${CLAUDE_PLUGIN_ROOT}/scripts/dispatcher.py" selftest`, run with the Bash tool and
+     `run_in_background: true` since a full build can take minutes. It runs `worker_check` and
+     `integration_check` in the main checkout exactly as the integrator does. Report PASS/FAIL per
+     check. On FAIL, read the log tail and diagnose: missing toolchain on PATH (e.g. `JAVA_HOME`
+     unset while Android Studio's bundled JDK exists, `node`/`python` not found), a build that is
+     already broken on the current branch, or a wrong command. Every code task's integration
+     will fail the same way until it's fixed, so say so plainly. Machine setup (env vars,
+     installs) is the user's to do; repo problems can become the first dispatcher tasks.
+   - A selftest pass with uncommitted changes in the main checkout reflects those changes, not
+     the last commit the workers will start from; mention that if the tree is dirty.
 
-6. Tell the user dispatcher mode activates at the next session start (or after `/clear`), and
-   that background workers' permission prompts will surface in the main session, so they may
-   want to pre-allow the worker_check commands.
+6. Tell the user: commit the new/changed files (workers start from the last commit and can't
+   see uncommitted work); dispatcher mode activates at the next session start (or after
+   `/clear`); background workers' permission prompts surface in the main session, so they may
+   want to pre-allow the worker_check commands; and the first sensible tasks (fix CLAUDE.md
+   conflicts, fix a broken build, create missing docs).

@@ -36,20 +36,25 @@ def local_exe(cmd, cwd):
     return cmd
 
 
-def _run_checks(root, t, cfg, log_path):
-    checks = cfg["commands"].get("integration_check", [])
+def run_checks(base, checks, log_path):
+    """Run configured check commands under `base` exactly as integration does. Shared with
+    `dispatcher selftest` so setup problems surface at init, not at the first merge."""
     if not checks:
-        return True, "no integration_check commands configured"
+        return True, "no commands configured"
     os.makedirs(os.path.dirname(log_path), exist_ok=True)
     with open(log_path, "w", encoding="utf-8") as log:
         for c in checks:
-            cwd = os.path.join(t["worktree"], c.get("cwd", "."))
+            cwd = os.path.join(base, c.get("cwd", "."))
             cmd = local_exe(d.cmd_for_os(c), cwd)
             log.write(f"$ ({c.get('cwd', '.')}) {cmd}\n")
             log.flush()
-            r = subprocess.run(cmd, cwd=cwd, shell=True, stdout=log, stderr=subprocess.STDOUT,
-                               timeout=c.get("timeout", 1800))
-            if r.returncode != 0:
+            try:
+                r = subprocess.run(cmd, cwd=cwd, shell=True, stdout=log, stderr=subprocess.STDOUT,
+                                   timeout=c.get("timeout", 1800))
+                code = r.returncode
+            except subprocess.TimeoutExpired:
+                code = f"timeout after {c.get('timeout', 1800)}s"
+            if code != 0:
                 log.close()
                 with open(log_path, "rb") as f:
                     raw = f.read()
@@ -58,8 +63,12 @@ def _run_checks(root, t, cfg, log_path):
                 except UnicodeDecodeError:  # tools write in the console code page (e.g. cp949)
                     text = raw.decode(locale.getpreferredencoding(False), errors="replace")
                 tail = "".join(text.splitlines(keepends=True)[-25:])
-                return False, f"`{cmd}` failed (exit {r.returncode}); log: {log_path}\n{tail}"
+                return False, f"`{cmd}` failed (exit {code}); log: {log_path}\n{tail}"
     return True, "checks passed"
+
+
+def _run_checks(root, t, cfg, log_path):
+    return run_checks(t["worktree"], cfg["commands"].get("integration_check", []), log_path)
 
 
 def _ignored(wt, path):
