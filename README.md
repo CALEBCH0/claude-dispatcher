@@ -66,7 +66,7 @@ The history record's `docs` field comes from the final diff.
 |---|---|---|
 | `.claude/dispatcher.json` | yes (ideally) | commands, exclusive resources, documentation paths, `max_workers`, `target_branch` |
 | `CHANGELOG.md`, `.changes/`, history JSONL | yes | written only by the integrator / fragments by workers |
-| `.claude/settings.json` | project choice | `{"worktree": {"baseRef": "head"}}` |
+| `.claude/settings.json` | project choice | `{"worktree": {"baseRef": "head"}}`, optionally `attribution` (init asks) |
 | `.worktreeinclude` | yes | gitignored files builds need (e.g. `local.properties`) |
 | `.claude/dispatcher.local.json` | **no** | optional machine-specific overrides (dicts merge, lists replace) |
 | `.claude/runtime/` | **no** | `tasks.json`, logs (machine-local) |
