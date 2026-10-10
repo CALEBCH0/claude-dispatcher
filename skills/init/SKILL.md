@@ -77,6 +77,11 @@ output alone does not mean "ignored".
    - `areas`: the allowed commit scopes, derived from the repo's subsystems/folders (e.g.
      `tracker, blocker, ml, build, ci, docs`); 5-12 short lowercase names. Tasks' `--areas`
      are validated against it, keeping `git log` scannable. Update mode: propose it if missing.
+   - **Path patterns** (resources, `docs_paths`) are relative to the repo root: `CLAUDE.md` is
+     only the root file, `ml/CLAUDE.md` only that one; `**/` means any folder (`**/CLAUDE.md`),
+     `*` stays within one folder, `**` crosses folders. Never rely on a bare name matching
+     subfolders. Default `docs_paths`: `**/README.md`, `**/CLAUDE.md`, `CHANGELOG.md`,
+     `docs/**`, `.changes/**`. In update mode, run `dispatcher lint` and fix what it reports.
    - `exclusive_resources`: only *semantic serialization points*, typically a handful:
      DB schema + migrations, app manifest, dependency/build config, global config/constants
      registries, generated schemas, public API registries. Use real paths from this repo.

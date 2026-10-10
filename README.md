@@ -98,6 +98,12 @@ root file is long and has single-subsystem sections (split by folder, not langua
 every nested CLAUDE.md as a design doc with its own lock, and the brief/reviewer keep
 folder-specific knowledge in the nearest nested file. Never-do rules stay in the root.
 
+## Path patterns
+Resource paths and `docs_paths` are relative to the repo root: `CLAUDE.md` is only the root
+file, `ml/CLAUDE.md` only that one; `**/` = any folder, `*` = within one folder, `**` = across
+folders. `dispatcher lint` (also run by `selftest`) warns when a bare-name pattern leaves
+same-named files in subfolders uncovered.
+
 ## Portable commands
 Commands never hardcode a user name or clone location. Placeholders are resolved at run time
 (worker briefs, selftest, integrator): `${MAIN_ROOT}`, `${MAIN_ROOT_POSIX}`, `${MAIN_ROOT_WSL}`

@@ -9,7 +9,6 @@ context compaction / session restarts.
 """
 import argparse
 import datetime as _dt
-import fnmatch
 import json
 import os
 import re
@@ -100,7 +99,8 @@ def load_config(root):
     doc.setdefault("roadmap", None)     # e.g. docs/ROADMAP.md
     doc.setdefault("backlog", None)     # e.g. docs/BACKLOG.md (decided, not yet scheduled)
     # Path patterns that count as documentation. A diff touching only these skips build checks.
-    doc.setdefault("docs_paths", ["README.md", "CHANGELOG.md", "CLAUDE.md", "docs/**",
+    # Root-anchored; `**/` = any folder (see match_path).
+    doc.setdefault("docs_paths", ["**/README.md", "**/CLAUDE.md", "CHANGELOG.md", "docs/**",
                                   doc["fragments_dir"] + "/**"])
     return cfg
 
@@ -195,13 +195,65 @@ def set_status(task, status, why=None):
 
 # --------------------------------------------------------------------------- resources
 
+_GLOB_CACHE = {}
+
+
+def _glob_regex(pattern):
+    """Repo-root-anchored glob: `*`/`?` stay within one path segment, `**/` = any folders
+    (including none), `**` = anything. A leading `/` is allowed and means the same as none."""
+    rx = _GLOB_CACHE.get(pattern)
+    if rx is None:
+        p, out, i = pattern.replace("\\", "/").lstrip("/"), [], 0
+        while i < len(p):
+            if p.startswith("**/", i):
+                out.append("(?:.*/)?"); i += 3
+            elif p.startswith("**", i):
+                out.append(".*"); i += 2
+            elif p[i] == "*":
+                out.append("[^/]*"); i += 1
+            elif p[i] == "?":
+                out.append("[^/]"); i += 1
+            else:
+                out.append(re.escape(p[i])); i += 1
+        rx = _GLOB_CACHE[pattern] = re.compile("".join(out) + r"\Z")
+    return rx
+
+
 def match_path(path, pattern):
-    path = path.replace("\\", "/")
-    if fnmatch.fnmatch(path, pattern):
-        return True
-    if "/" not in pattern and fnmatch.fnmatch(path.rsplit("/", 1)[-1], pattern):
-        return True
-    return pattern.startswith("**/") and fnmatch.fnmatch(path, pattern[3:])
+    """Patterns are relative to the repo root: `CLAUDE.md` is only the root file and
+    `ml/CLAUDE.md` only that one; write `**/CLAUDE.md` to mean every folder. (No gitignore-style
+    "bare name matches anywhere": that made a root-file lock also lock every nested namesake.)"""
+    return bool(_glob_regex(pattern).match(path.replace("\\", "/").lstrip("/")))
+
+
+def lint_patterns(cfg, root):
+    """Warn about bare-name patterns (no `/`, no `**/`) that match only the root file while
+    same-named tracked files exist in subfolders that nothing else covers. Generic: works for
+    any file name, nothing is special-cased."""
+    files = git(["ls-files"], root).stdout.splitlines()
+    sections = [(f"resource {n}", r.get("paths", [])) for n, r in cfg["exclusive_resources"].items()]
+    sections.append(("documentation.docs_paths", cfg["documentation"]["docs_paths"]))
+    all_res = [p for _, r in cfg["exclusive_resources"].items() for p in r.get("paths", [])]
+    warnings = []
+    for where, pats in sections:
+        covering = cfg["documentation"]["docs_paths"] if where.startswith("documentation") else all_res
+        for pat in pats:
+            bare = pat.replace("\\", "/").lstrip("/")
+            if "/" in bare:
+                continue
+            nested = [f for f in files if f.rsplit("/", 1)[-1] != f and match_path(f.rsplit("/", 1)[-1], bare)]
+            uncovered = [f for f in nested if not any(match_path(f, p) for p in covering)]
+            if uncovered:
+                warnings.append(f"{where}: '{pat}' matches only the repo-root file; not covered by any "
+                                f"{'docs path' if where.startswith('documentation') else 'resource'}: "
+                                f"{', '.join(uncovered[:5])}{' ...' if len(uncovered) > 5 else ''} "
+                                f"(use '**/{bare}' for every folder, or add those paths explicitly)")
+    return warnings
+
+
+def cmd_lint(a, root):
+    w = lint_patterns(load_config(root), root)
+    print("\n".join(f"WARN {x}" for x in w) if w else "OK patterns look consistent")
 
 
 def resources_for(cfg, files):
@@ -326,6 +378,8 @@ def cmd_brief(a, root):
                  f"    git checkout -B {t['branch']} {t['base_commit']}")
     L.append("Report the branch name Claude Code originally created for this worktree as ORIG_BRANCH.")
     L += ["", f"Target branch: `{t['target']}` (never commit to it or touch the main checkout)", "",
+          "Paths below are relative to the repo root: `CLAUDE.md` means only the root file, "
+          "`ml/CLAUDE.md` only that one, `**/` means any folder.", "",
           "## Exclusive resources you hold"]
     L += [f"- {c}: {', '.join(res[c].get('paths', [])) or res[c].get('note', '(non-file resource)')}"
           for c in t["claims"]] or ["- (none)"]
@@ -788,6 +842,8 @@ def cmd_selftest(a, root):
     sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
     import integrate
     cfg = load_config(root)
+    for w in lint_patterns(cfg, root):
+        print(f"WARN {w}")
     kinds = ["worker_check"] + ([] if a.quick else ["integration_check"])
     ok_all = True
     for kind in kinds:
@@ -840,6 +896,7 @@ def main():
     sp.add_parser("next")
     p = sp.add_parser("status"); p.add_argument("--json", action="store_true"); p.add_argument("--all", action="store_true")
     sp.add_parser("cleanup")
+    sp.add_parser("lint")
     p = sp.add_parser("selftest"); p.add_argument("--quick", action="store_true", help="worker_check only")
 
     a = ap.parse_args()
