@@ -38,6 +38,12 @@ commits, mergedAt), and commits that as `chore(<ID>): ...`. Workers may not edit
 history directly. Confirmed design decisions from discussion become `--type decision` tasks, and
 confirmed "maybe later" approaches become `--type idea` tasks (IDEAS.md, no review by default).
 
+Concrete follow-ups (from worker/researcher reports or the user) become backlog entries
+`- **B007** [area] action - why/source` via a `--type backlog` task, after the user confirms.
+A task that works an entry is dispatched with `--backlog B007`; the integrator removes that
+line in its metadata commit when the task merges (cancelled tasks leave it), and the history
+record carries `"backlog": "B007"`.
+
 Docs requirements are split: **required by type** (decision -> design docs/ADR, idea -> IDEAS,
 setup -> README, roadmap -> ROADMAP) is in the brief; everything else is the **worker's judgment**
 (it has seen the actual change), challenged by the reviewer. The orchestrator never predicts docs.
@@ -51,6 +57,7 @@ The history record's `docs` field comes from the final diff.
 | ADR | why a major choice was made |
 | CHANGELOG | what changed |
 | IDEAS | what might be worth exploring |
+| BACKLOG | what is decided but not yet scheduled |
 | ROADMAP | what we intend to do |
 | dispatcher task | what is being done now |
 

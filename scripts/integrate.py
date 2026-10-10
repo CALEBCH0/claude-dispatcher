@@ -11,6 +11,7 @@ Exit codes: 0 merged, 1 NEEDS_FIX, 2 not runnable, 3 merge blocked by the main c
 import json
 import locale
 import os
+import re
 import subprocess
 
 import dispatcher as d
@@ -132,7 +133,7 @@ def _write_metadata(root, cfg, t):
     changed = d.git(["diff", "--name-only", f"{t['target']}...HEAD"], wt).stdout.split()
     frag_prefix = doc["fragments_dir"].rstrip("/") + "/"
     docs = [f for f in changed if d.is_doc_path(cfg, f) and not f.startswith(frag_prefix)]
-    touched, notes = [], []
+    touched, notes, did = [], [], []
 
     frag_rel = f"{doc['fragments_dir']}/{tid}.md"
     frag = os.path.join(wt, frag_rel)
@@ -148,6 +149,26 @@ def _write_metadata(root, cfg, t):
         d.git(["rm", "-q", frag_rel], wt)
         touched.append(doc["changelog"])
         docs.append(doc["changelog"])
+        did.append("fold changelog fragment")
+
+    bid = t.get("backlog_item")
+    if bid and doc.get("backlog"):
+        bp = os.path.join(wt, doc["backlog"])
+        if os.path.exists(bp):
+            with open(bp, encoding="utf-8") as f:
+                lines = f.read().splitlines(keepends=True)
+            entry = re.compile(r"^\s*[-*]\s*\*\*" + re.escape(bid) + r"\*\*")
+            kept = [l for l in lines if not entry.match(l)]
+            if len(kept) < len(lines):
+                with open(bp, "w", encoding="utf-8", newline="") as f:
+                    f.write("".join(kept))
+                touched.append(doc["backlog"])
+                docs.append(doc["backlog"])
+                did.append(f"remove backlog {bid}")
+            else:
+                notes.append(f"backlog entry {bid} not found in {doc['backlog']}; nothing removed")
+        else:
+            notes.append(f"backlog file {doc['backlog']} missing; {bid} not removed")
 
     if doc.get("history"):
         if _ignored(wt, doc["history"]):
@@ -157,18 +178,19 @@ def _write_metadata(root, cfg, t):
             os.makedirs(os.path.dirname(hp) or wt, exist_ok=True)
             rec = {"task": tid, "title": t.get("title") or t["desc"][:80], "type": t.get("type", []),
                    "areas": t.get("areas", []), "claims": t["claims"], "commits": commits,
-                   "docs": sorted(set(docs)),
+                   "docs": sorted(set(docs)), "backlog": bid,
                    "mergedAt": d.now(), "target": t["target"]}
             with open(hp, "a", encoding="utf-8", newline="\n") as f:
                 f.write(json.dumps(rec) + "\n")
             touched.append(doc["history"])
+            did.append("record history")
 
     for n in notes:
         print(f"note: {n}")
     if not touched:
         return False, None
     d.git(["add", "--"] + touched, wt)
-    d.git(["commit", "-q", "-m", f"chore({tid}): fold changelog fragment and record history"], wt)
+    d.git(["commit", "-q", "-m", f"chore({tid}): {', '.join(did)}"], wt)
     return True, None
 
 

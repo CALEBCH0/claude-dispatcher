@@ -12,6 +12,7 @@ import datetime as _dt
 import fnmatch
 import json
 import os
+import re
 import subprocess
 import sys
 import time
@@ -89,6 +90,7 @@ def load_config(root):
     doc.setdefault("readme", "README.md")
     doc.setdefault("ideas", None)       # e.g. docs/IDEAS.md
     doc.setdefault("roadmap", None)     # e.g. docs/ROADMAP.md
+    doc.setdefault("backlog", None)     # e.g. docs/BACKLOG.md (decided, not yet scheduled)
     # Path patterns that count as documentation. A diff touching only these skips build checks.
     doc.setdefault("docs_paths", ["README.md", "CHANGELOG.md", "CLAUDE.md", "docs/**",
                                   doc["fragments_dir"] + "/**"])
@@ -96,8 +98,9 @@ def load_config(root):
 
 
 TASK_TYPES = ["feature", "fix", "refactor", "perf", "decision", "idea", "setup", "roadmap",
-              "docs", "test", "chore"]
-NO_QC_BY_DEFAULT = {"idea"}  # speculative, user-confirmed; review on request with --qc
+              "backlog", "docs", "test", "chore"]
+NO_QC_BY_DEFAULT = {"idea", "backlog"}  # user-confirmed notes; review on request with --qc
+BACKLOG_ID = re.compile(r"^B\d{3,}$")
 
 
 def is_doc_path(cfg, path):
@@ -253,6 +256,9 @@ def cmd_new(a, root):
     bad = [x for x in types if x not in TASK_TYPES]
     if bad:
         raise SystemExit(f"error: unknown type {bad}; known: {TASK_TYPES}")
+    backlog = (a.backlog or "").strip().upper() or None
+    if backlog and not BACKLOG_ID.match(backlog):
+        raise SystemExit(f"error: --backlog must look like B007, got {a.backlog!r}")
     with State(root) as st:
         tid = f"T{st.data['next_id']:03d}"
         st.data["next_id"] += 1
@@ -264,6 +270,7 @@ def cmd_new(a, root):
             "target": None, "base_commit": None, "branch": f"dispatch/{tid}",
             "worktree": None, "agent": None, "reviewer": None, "orig_branch": None,
             "resume": False, "created": now(), "updated": now(), "notes": [],
+            "backlog_item": backlog,
         }
         print(f"{tid} created (QUEUED) type={','.join(types)} claims={claims or '-'} "
               f"qc={'yes' if st.tasks[tid]['qc'] else 'no'}")
@@ -346,6 +353,15 @@ def doc_policy(cfg, t):
                         "a task list: never phrase entries as TODOs.")
     if "setup" in types and doc.get("readme"):
         required.append(f"Update `{doc['readme']}` for the setup/build/workflow change.")
+    if "backlog" in types and doc.get("backlog"):
+        required.append(f"Add the confirmed entries to `{doc['backlog']}`, one line each: "
+                        "`- **B<next free number>** [area] <concrete action> - <why / source, e.g. from T005 review>`. "
+                        "Read the file for the highest number ever used (including any noted as removed); numbers are "
+                        "never reused. Entries must be concrete and actionable; anything speculative belongs in IDEAS, "
+                        "multi-step plans in the roadmap. Change no code.")
+    if t.get("backlog_item") and doc.get("backlog"):
+        required.append(f"This task implements backlog item {t['backlog_item']}. Do NOT edit `{doc['backlog']}`: the "
+                        "integrator removes the entry when this task merges.")
     if "roadmap" in types and doc.get("roadmap"):
         required.append(f"Update `{doc['roadmap']}` (committed plans only; speculative items belong in IDEAS).")
     L = [f"## Documentation and commits (task type: {'/'.join(sorted(types))})",
@@ -359,8 +375,9 @@ def doc_policy(cfg, t):
           f"- durable design decision made while implementing: {design}{adr}",
           "- internal refactor / tiny fix: usually no docs"]
     if doc.get("ideas"):
-        L.append(f"- promising approach you noticed but did not do: mention it under NOTES in your report "
-                 f"(the user decides whether it goes in `{doc['ideas']}`); do not edit IDEAS yourself unless required")
+        L.append("- follow-up work or a promising approach you noticed but did not do: list it under NOTES in your "
+                 "report (concrete or speculative, say which); the user decides whether it goes in the backlog or "
+                 "IDEAS. Do not edit those files yourself unless required above")
     if doc.get("design_docs"):
         L.append(f"Design docs in this project: {', '.join(doc['design_docs'])}. Editing one that is an exclusive "
                  "resource you do not hold means reporting BLOCKED like any other resource.")
@@ -719,6 +736,7 @@ def main():
         p.add_argument("--type", default="feature", help=",".join(TASK_TYPES))
         p.add_argument("--areas", help="comma-separated areas, e.g. notifications,database")
         p.add_argument("--title", help="short title for history/commits (default: first line of desc)")
+        p.add_argument("--backlog", help="backlog entry this task implements, e.g. B007 (removed at merge)")
     for name in ("start", "brief", "rebase", "check-diff", "salvage", "integrate"):
         sp.add_parser(name).add_argument("id")
     p = sp.add_parser("set"); p.add_argument("id"); p.add_argument("pairs", nargs="+")

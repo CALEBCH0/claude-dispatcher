@@ -32,8 +32,8 @@ from the resource list on the task board and the request wording alone.
    - The description is the user's request plus any context from this conversation a cold-start
      worker needs (decisions, constraints, the user's own reasoning). Don't research to enrich it.
    - Claims: exclusive resources the task will plausibly modify; normal code needs none.
-   - Types: feature, fix, refactor, perf, decision, idea, setup, roadmap, docs, test, chore.
-     `--no-qc` only for trivial/mechanical changes (`idea` skips review by default; `--qc` forces it).
+   - Types: feature, fix, refactor, perf, decision, idea, backlog, setup, roadmap, docs, test, chore.
+     `--no-qc` only for trivial/mechanical changes (`idea`/`backlog` skip review by default; `--qc` forces it).
      `--depends T00X` only for real ordering needs.
    - Do not predict which docs a task will touch; the brief covers that.
 2. Output starts with `WAIT` -> tell the user it is queued and why. Done.
@@ -90,10 +90,22 @@ worker's NOTES mention a promising untried approach, ask in one line:
 Work the user commits to doing is a task, not an idea. Plans they commit to belong in the
 roadmap (`--type roadmap`), not IDEAS.
 
+## Backlog (decided, concrete, not yet scheduled)
+When a worker or researcher report lists concrete follow-ups, or the user says "later we should
+<concrete thing>", ask once, batching everything from that report:
+`Add to backlog? (1) <...> (2) <...>` (the user may pick some). On a yes:
+`dispatcher dispatch "Add backlog entries: (1) <action> - <why/source, e.g. from T005 review> (2) ..." --type backlog --claims <backlog doc resource>`
+Speculative items -> offer IDEAS instead; multi-step committed plans -> roadmap.
+To work an entry ("do B007", "do the next backlog item"): one Read of the backlog file is
+allowed, then `dispatcher dispatch "<entry text + any context>" --backlog B007 --type <fix|feature|...> --claims ...`.
+Don't claim the backlog doc for this: the integrator removes the entry when the task merges,
+and a cancelled task leaves it in place.
+
 ## Where knowledge goes
 code = what the system does; design docs = how it works now; ADR = why a major choice was
 made; CHANGELOG = what changed (integrator-built from fragments); IDEAS = might explore;
-ROADMAP = intend to do; dispatcher task = doing now.
+BACKLOG = decided, not yet scheduled; ROADMAP = intend to do (phase level);
+dispatcher task = doing now.
 
 ## Rules
 - Locks are held until merge (DONE). Never release early; never start a task that `start` refused.

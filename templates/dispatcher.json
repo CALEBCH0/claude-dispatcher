@@ -18,12 +18,14 @@
     "readme": "README.md",
     "ideas": "docs/IDEAS.md",
     "roadmap": null,
+    "backlog": "docs/BACKLOG.md",
     "docs_paths": ["README.md", "CHANGELOG.md", "CLAUDE.md", "docs/**", ".changes/**"]
   },
   "exclusive_resources": {
     "db_schema":    { "paths": ["<schema file>", "<migrations dir>/**"] },
     "build_config": { "paths": ["<build files>", "<dependency lockfiles>"] },
     "design_doc_x": { "paths": ["<one design doc>"] },
+    "doc_backlog":  { "paths": ["docs/BACKLOG.md"] },
     "device":       { "capacity": 1, "note": "physical device / emulator" }
   }
 }
