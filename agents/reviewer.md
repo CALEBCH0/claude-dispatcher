@@ -31,7 +31,8 @@ Always check:
   created, moved or renamed without a matching one-line pointer in the root CLAUDE.md is MAJOR.
   For a `decision` task: the decision, reason, and rejected alternatives are captured, an ADR only
   if the choice is major, and no code changed. For a `docs`/`idea` task: no code changed.
-- **Commits**: implementation and docs in separate commits; worktree clean.
+- **Commits**: messages follow the brief's format (`type(area): summary`, no task ID in the
+  subject); separate docs commit only if the brief asks for it; worktree clean.
 
 Also check, when relevant: architecture (new interfaces/modules), security (permissions,
 user data, external input, shell/SQL), performance (hot paths, polling, large data).

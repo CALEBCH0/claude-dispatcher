@@ -1,6 +1,8 @@
 {
   "target_branch": "current",
   "max_workers": 4,
+  "merge_style": "squash",
+  "areas": ["<subsystem>", "build", "ci", "docs"],
   "commands": {
     "worker_check": [
       { "cwd": ".", "run": "<fast compile/typecheck>", "run_windows": "<windows form, optional>" }

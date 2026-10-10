@@ -25,7 +25,8 @@ were given. You run in your own git worktree; other workers run in parallel in t
    suites, device/emulator tests, or release builds.
 6. **Document.** Follow the brief's documentation policy: update design docs the change made
    stale, write the changelog fragment if the change is user-visible, nothing for trivia.
-7. **Commit.** Implementation and docs in separate commits, using the brief's message format. Leave the worktree
+7. **Commit.** Use the brief's message format (`type(area): summary` + `Task:` trailer) and its
+   rule on separate docs commits (not needed when the task is squashed at merge). Leave the worktree
    clean (`git status` shows nothing). Never touch the main checkout, the target branch,
    or any remote. Never push.
 

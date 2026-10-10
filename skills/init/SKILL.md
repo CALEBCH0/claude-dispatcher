@@ -71,6 +71,12 @@ output alone does not mean "ignored".
      `.claude/dispatcher.local.json` (same shape; dicts merge, lists replace; must be
      gitignored), never in the committed file. In update mode, convert existing hardcoded
      absolute paths to placeholders.
+   - `merge_style`: `"squash"` (default: each task lands as ONE commit on the target branch,
+     `type(area): summary` with `Task:`/`Backlog:` trailers) or `"commits"` (keep every worker
+     commit plus the integrator's changelog commit). Mention the choice; default squash.
+   - `areas`: the allowed commit scopes, derived from the repo's subsystems/folders (e.g.
+     `tracker, blocker, ml, build, ci, docs`); 5-12 short lowercase names. Tasks' `--areas`
+     are validated against it, keeping `git log` scannable. Update mode: propose it if missing.
    - `exclusive_resources`: only *semantic serialization points*, typically a handful:
      DB schema + migrations, app manifest, dependency/build config, global config/constants
      registries, generated schemas, public API registries. Use real paths from this repo.

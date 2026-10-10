@@ -177,7 +177,9 @@ def _write_metadata(root, cfg, t):
             hp = os.path.join(wt, doc["history"])
             os.makedirs(os.path.dirname(hp) or wt, exist_ok=True)
             rec = {"task": tid, "title": t.get("title") or t["desc"][:80], "type": t.get("type", []),
-                   "areas": t.get("areas", []), "claims": t["claims"], "commits": commits,
+                   "areas": t.get("areas", []), "claims": t["claims"],
+                   # squashed commits get new hashes; find the task's commit via `git log --grep "Task: <ID>"`
+                   "commits": commits if cfg["merge_style"] == "commits" else None,
                    "docs": sorted(set(docs)), "backlog": bid,
                    "mergedAt": d.now(), "target": t["target"]}
             with open(hp, "a", encoding="utf-8", newline="\n") as f:
@@ -190,8 +192,26 @@ def _write_metadata(root, cfg, t):
     if not touched:
         return False, None
     d.git(["add", "--"] + touched, wt)
-    d.git(["commit", "-q", "-m", f"chore({tid}): {', '.join(did)}"], wt)
+    d.git(["commit", "-q", "-m", f"chore(changelog): {', '.join(did)}\n\n{d.commit_trailers(t)}"], wt)
+    t["_did"] = did  # summarized in the squashed commit body
     return True, None
+
+
+def _squash(wt, t, target, meta):
+    """Replace the task's commits (worker commits + integrator metadata commit) with ONE commit:
+    `type(area): title`, a body listing what went in, and Task/Backlog trailers."""
+    # Squash onto the commit the task was rebased onto, NOT the target branch's current tip: if the
+    # target moved during checks, a soft reset to its tip would make this commit's snapshot silently
+    # revert the newer work. The fast-forward then fails and the normal retry rebases properly.
+    onto = d.git(["merge-base", "HEAD", target], wt).stdout.strip()
+    worker_tip = "HEAD~1" if meta else "HEAD"
+    subjects = d.git(["log", "--reverse", "--format=%s", f"{onto}..{worker_tip}"], wt).stdout.splitlines()
+    body = [f"- {s}" for s in subjects if s.strip()]
+    if t.get("_did"):
+        body.append(f"- {', '.join(t['_did'])}")
+    msg = d.commit_subject(t) + "\n\n" + ("\n".join(body) + "\n\n" if body else "") + d.commit_trailers(t)
+    d.git(["reset", "-q", "--soft", onto], wt)
+    d.git(["commit", "-q", "-m", msg], wt)
 
 
 def _fast_forward(root, branch, target):
@@ -249,9 +269,14 @@ def run(root, tid):
                 d.git(["reset", "-q", "--hard", "HEAD~1"], wt)  # hand the worker back its own commits only
             return _fail(root, tid, msg)
 
+        pre = d.git(["rev-parse", "HEAD"], wt).stdout.strip()
+        if cfg["merge_style"] == "squash":
+            _squash(wt, t, target, meta)
+
         r = _fast_forward(root, branch, target)
         if r.returncode == 0:
             break
+        d.git(["reset", "-q", "--hard", pre], wt)  # undo the squash: worker commits (+ metadata) again
         if meta:
             d.git(["reset", "-q", "--hard", "HEAD~1"], wt)  # regenerate metadata after the next rebase
         err = (r.stderr or r.stdout).strip()

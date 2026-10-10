@@ -72,6 +72,24 @@ The history record's `docs` field comes from the final diff.
 | `.claude/runtime/` | **no** | `tasks.json`, logs (machine-local) |
 | `.claude/worktrees/` | **no** | worker checkouts |
 
+## Commits
+`merge_style: "squash"` (default): each task lands on the target branch as ONE commit. Workers
+commit freely in their worktree (review and fix rounds work on those); at merge the integrator
+folds the changelog/history and squashes everything into:
+```
+fix(tracker): end sessions at screen off
+
+- <worker commit subjects>
+- fold changelog fragment, record history
+
+Task: T005
+Backlog: B003
+```
+Subject = `type(area): title` (type from the task type, area = first `--areas`, validated
+against `areas` in the config). Task/backlog IDs are trailers, not subjects: task numbers are
+per machine. Find a task's commit with `git log --grep "Task: T005"`. `merge_style: "commits"`
+keeps every worker commit and the integrator's `chore(changelog)` commit instead.
+
 ## Nested CLAUDE.md files
 The root CLAUDE.md is loaded by every session and every dispatcher agent; a subfolder's
 CLAUDE.md loads only when an agent works in that folder. Init suggests splitting

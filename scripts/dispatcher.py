@@ -85,6 +85,10 @@ def load_config(root):
     cfg.setdefault("target_branch", "current")
     cfg.setdefault("commands", {})
     cfg.setdefault("exclusive_resources", {})
+    cfg.setdefault("merge_style", "squash")  # squash: one commit per task; commits: keep worker commits
+    cfg.setdefault("areas", [])              # allowed commit scopes; empty = any
+    if cfg["merge_style"] not in ("squash", "commits"):
+        raise SystemExit(f"error: merge_style must be squash or commits, got {cfg['merge_style']!r}")
     doc = cfg.setdefault("documentation", {})
     doc.setdefault("changelog", "CHANGELOG.md")        # null disables changelog folding
     doc.setdefault("fragments_dir", ".changes")
@@ -260,6 +264,10 @@ def cmd_new(a, root):
     bad = [x for x in types if x not in TASK_TYPES]
     if bad:
         raise SystemExit(f"error: unknown type {bad}; known: {TASK_TYPES}")
+    areas = [x.strip() for x in (a.areas or "").split(",") if x.strip()]
+    off = [x for x in areas if cfg["areas"] and x not in cfg["areas"]]
+    if off:
+        raise SystemExit(f"error: unknown area {off}; allowed: {cfg['areas']}")
     backlog = (a.backlog or "").strip().upper() or None
     if backlog and not BACKLOG_ID.match(backlog):
         raise SystemExit(f"error: --backlog must look like B007, got {a.backlog!r}")
@@ -268,7 +276,7 @@ def cmd_new(a, root):
         st.data["next_id"] += 1
         st.tasks[tid] = {
             "id": tid, "title": a.title or a.desc.splitlines()[0][:80], "desc": a.desc,
-            "type": types, "areas": [x.strip() for x in (a.areas or "").split(",") if x.strip()],
+            "type": types, "areas": areas,
             "status": "QUEUED", "claims": claims,
             "qc": a.qc or (not a.no_qc and not NO_QC_BY_DEFAULT.intersection(types)), "depends_on": [d.upper() for d in (a.depends or "").split(",") if d],
             "target": None, "base_commit": None, "branch": f"dispatch/{tid}",
@@ -396,8 +404,15 @@ def doc_policy(cfg, t):
         L += [f"Changelog: never edit `{doc['changelog']}` directly. Write `{doc['fragments_dir']}/{tid}.md` with one "
               f"line per entry, each `<Category>: <user-facing text>`, Category one of "
               f"{'/'.join(CHANGELOG_CATEGORIES)}. The integrator folds it into the changelog."]
-    L += [f"Commits: implementation as `<type>({tid}): <summary>` (feat/fix/refactor/perf/test/chore); docs and the "
-          f"changelog fragment in a separate `docs({tid}): <summary>` commit.",
+    fmt = (f"Commit messages: `<type>(<area>): <summary>` (type: feat/fix/refactor/perf/test/docs/chore; "
+           f"area: {', '.join(t.get('areas') or []) or 'the subsystem you changed'}), imperative, under ~72 chars, "
+           f"no task ID in the subject; end each message with a trailer line `Task: {tid}`.")
+    if cfg.get("merge_style", "squash") == "squash":
+        L += [fmt + " Your commits are combined into ONE commit when the task merges, so commit as often as is "
+              "useful and don't split docs into a separate commit."]
+    else:
+        L += [fmt + " Put docs and the changelog fragment in a separate `docs(<area>): ...` commit."]
+    L += [
           "Do not document trivia. Accurate and short beats complete. Docs describe the current truth, "
           "not the history of the discussion."]
     return "\n".join(L)
@@ -451,6 +466,28 @@ def expand(cmd, root):
                              f"(known: {', '.join(values)}, env:NAME)")
         return values[m.group(2)]
     return PLACEHOLDER.sub(sub, cmd)
+
+
+COMMIT_TYPE = {"feature": "feat", "fix": "fix", "refactor": "refactor", "perf": "perf", "test": "test",
+               "docs": "docs", "idea": "docs", "decision": "docs", "backlog": "docs", "roadmap": "docs",
+               "setup": "chore", "chore": "chore"}
+
+
+def commit_subject(t):
+    """`type(area): title` - no task ID; IDs go in trailers."""
+    ctype = COMMIT_TYPE.get((t.get("type") or ["feature"])[0], "chore")
+    scope = f"({t['areas'][0]})" if t.get("areas") else ""
+    title = (t.get("title") or t["desc"].splitlines()[0]).strip().rstrip(".")
+    title = re.sub(r"^\s*(feat|fix|refactor|perf|test|docs|chore)(\([^)]*\))?:\s*", "", title)  # no double prefix
+    subject = f"{ctype}{scope}: {title}"
+    return subject if len(subject) <= 72 else subject[:71].rstrip() + "..."
+
+
+def commit_trailers(t):
+    lines = [f"Task: {t['id']}"]
+    if t.get("backlog_item"):
+        lines.append(f"Backlog: {t['backlog_item']}")
+    return "\n".join(lines)
 
 
 def cmd_for_os(c, root):
@@ -699,6 +736,8 @@ def cmd_status(a, root):
     held = {r: holders(st, r) for r in cfg["exclusive_resources"]}
     print("locks: " + (", ".join(f"{r}={'/'.join(h)}" for r, h in held.items() if h) or "none"))
     print("resources: " + ", ".join(cfg["exclusive_resources"]))
+    if cfg["areas"]:
+        print("areas: " + ", ".join(cfg["areas"]))
 
 
 def cmd_cleanup(a, root):

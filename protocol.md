@@ -35,6 +35,9 @@ from the resource list on the task board and the request wording alone.
    - Types: feature, fix, refactor, perf, decision, idea, backlog, setup, roadmap, docs, test, chore.
      `--no-qc` only for trivial/mechanical changes (`idea`/`backlog` skip review by default; `--qc` forces it).
      `--depends T00X` only for real ordering needs.
+   - Areas: pick from the board's `areas:` list (it is the commit scope); first area = main one.
+   - Title: becomes the commit subject `type(area): <title>`. Imperative and specific
+     ("end sessions at screen off", not "session fix"), no task ID, under ~60 chars.
    - Do not predict which docs a task will touch; the brief covers that.
 2. Output starts with `WAIT` -> tell the user it is queued and why. Done.
    Output starts with `OK` -> spawn a background Agent: `subagent_type` `dispatcher:worker`,
