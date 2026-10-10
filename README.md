@@ -68,8 +68,16 @@ The history record's `docs` field comes from the final diff.
 | `CHANGELOG.md`, `.changes/`, history JSONL | yes | written only by the integrator / fragments by workers |
 | `.claude/settings.json` | project choice | `{"worktree": {"baseRef": "head"}}` |
 | `.worktreeinclude` | yes | gitignored files builds need (e.g. `local.properties`) |
+| `.claude/dispatcher.local.json` | **no** | optional machine-specific overrides (dicts merge, lists replace) |
 | `.claude/runtime/` | **no** | `tasks.json`, logs (machine-local) |
 | `.claude/worktrees/` | **no** | worker checkouts |
+
+## Portable commands
+Commands never hardcode a user name or clone location. Placeholders are resolved at run time
+(worker briefs, selftest, integrator): `${MAIN_ROOT}`, `${MAIN_ROOT_POSIX}`, `${MAIN_ROOT_WSL}`
+(`/mnt/c/...`), `${HOME}`, `${env:NAME}`. `MAIN_ROOT` is always the main checkout, so untracked
+things that live only there (e.g. a venv) work from worker worktrees. `run` is the POSIX form,
+`run_windows` the Windows form. Unknown placeholders or unset env vars fail loudly.
 
 ## Use
 ```

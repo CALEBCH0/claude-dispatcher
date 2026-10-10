@@ -37,7 +37,7 @@ def local_exe(cmd, cwd):
     return cmd
 
 
-def run_checks(base, checks, log_path):
+def run_checks(base, checks, log_path, root):
     """Run configured check commands under `base` exactly as integration does. Shared with
     `dispatcher selftest` so setup problems surface at init, not at the first merge."""
     if not checks:
@@ -46,7 +46,7 @@ def run_checks(base, checks, log_path):
     with open(log_path, "w", encoding="utf-8") as log:
         for c in checks:
             cwd = os.path.join(base, c.get("cwd", "."))
-            cmd = local_exe(d.cmd_for_os(c), cwd)
+            cmd = local_exe(d.cmd_for_os(c, root), cwd)
             log.write(f"$ ({c.get('cwd', '.')}) {cmd}\n")
             log.flush()
             try:
@@ -69,7 +69,7 @@ def run_checks(base, checks, log_path):
 
 
 def _run_checks(root, t, cfg, log_path):
-    return run_checks(t["worktree"], cfg["commands"].get("integration_check", []), log_path)
+    return run_checks(t["worktree"], cfg["commands"].get("integration_check", []), log_path, root)
 
 
 def _ignored(wt, path):

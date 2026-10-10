@@ -77,6 +77,10 @@ def load_config(root):
         raise SystemExit(f"error: no dispatcher config at {p} (run /dispatcher:init)")
     with open(p, encoding="utf-8") as f:
         cfg = json.load(f)
+    local = os.path.join(root, ".claude", "dispatcher.local.json")  # gitignored, machine-specific
+    if os.path.exists(local):
+        with open(local, encoding="utf-8") as f:
+            cfg = deep_merge(cfg, json.load(f))
     cfg.setdefault("max_workers", 4)
     cfg.setdefault("target_branch", "current")
     cfg.setdefault("commands", {})
@@ -324,7 +328,7 @@ def cmd_brief(a, root):
     wc = cfg["commands"].get("worker_check", [])
     if wc:
         L.append("Run only these checks (plus narrowly targeted tests for code you changed):")
-        L += [f"- in `{c.get('cwd', '.')}`: `{bash_form(cmd_for_os(c), os.path.join(root, c.get('cwd', '.')))}`"
+        L += [f"- in `{c.get('cwd', '.')}`: `{bash_form(cmd_for_os(c, root), os.path.join(root, c.get('cwd', '.')))}`"
               for c in wc]
     L.append("Do NOT run full builds, full test suites, lint-all, device/emulator tests, or release builds. "
              "The integrator does that.")
@@ -401,8 +405,51 @@ def bash_form(cmd, cwd):
     return cmd
 
 
-def cmd_for_os(c):
-    return c.get("run_windows", c["run"]) if os.name == "nt" else c["run"]
+def deep_merge(base, over):
+    """Dicts merge recursively; anything else (lists, strings) in `over` replaces `base`."""
+    if isinstance(base, dict) and isinstance(over, dict):
+        out = dict(base)
+        for k, v in over.items():
+            out[k] = deep_merge(base.get(k), v) if k in base else v
+        return out
+    return over
+
+
+def wsl_path(p):
+    r"""C:\Users\x -> /mnt/c/Users/x (WSL's default automount)."""
+    drive, rest = os.path.splitdrive(os.path.abspath(p))
+    if len(drive) == 2 and drive[1] == ":":
+        return f"/mnt/{drive[0].lower()}" + rest.replace("\\", "/")
+    return p.replace("\\", "/")
+
+
+PLACEHOLDER = re.compile(r"\$\{(env:)?([A-Za-z_][A-Za-z0-9_]*)\}")
+
+
+def expand(cmd, root):
+    """Resolve machine-specific parts of a configured command at run time, so the committed
+    config never hardcodes a user name or clone location."""
+    root = os.path.normpath(root)
+    values = {"MAIN_ROOT": root, "MAIN_ROOT_POSIX": root.replace("\\", "/"),
+              "MAIN_ROOT_WSL": wsl_path(root), "HOME": os.path.expanduser("~")}
+
+    def sub(m):
+        if m.group(1):
+            v = os.environ.get(m.group(2))
+            if v is None:
+                raise SystemExit(f"error: command uses ${{env:{m.group(2)}}} but it is not set: {cmd}")
+            return v
+        if m.group(2) not in values:
+            raise SystemExit(f"error: unknown placeholder ${{{m.group(2)}}} in: {cmd} "
+                             f"(known: {', '.join(values)}, env:NAME)")
+        return values[m.group(2)]
+    return PLACEHOLDER.sub(sub, cmd)
+
+
+def cmd_for_os(c, root):
+    """The command for this platform (`run_windows` on Windows, else `run`), placeholders resolved.
+    `root` is the MAIN checkout (where untracked things like venvs live), not a worktree."""
+    return expand(c.get("run_windows", c["run"]) if os.name == "nt" else c["run"], root)
 
 
 def cmd_set(a, root):
@@ -701,9 +748,9 @@ def cmd_selftest(a, root):
         checks = cfg["commands"].get(kind, [])
         print(f"--- {kind}: {len(checks)} command(s)")
         for c in checks:
-            print(f"    workers run: {bash_form(cmd_for_os(c), os.path.join(root, c.get('cwd', '.')))}"
-                  if kind == "worker_check" else f"    integrator runs: {cmd_for_os(c)}")
-        ok, msg = integrate.run_checks(root, checks, os.path.join(paths(root)["logs"], f"selftest-{kind}.log"))
+            print(f"    workers run: {bash_form(cmd_for_os(c, root), os.path.join(root, c.get('cwd', '.')))}"
+                  if kind == "worker_check" else f"    integrator runs: {cmd_for_os(c, root)}")
+        ok, msg = integrate.run_checks(root, checks, os.path.join(paths(root)["logs"], f"selftest-{kind}.log"), root)
         print(("PASS " if ok else "FAIL ") + msg)
         ok_all &= ok
     dirty = main_dirty(root)

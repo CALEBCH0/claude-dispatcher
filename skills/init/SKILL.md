@@ -36,6 +36,19 @@ output alone does not mean "ignored".
    - `commands.integration_check`: full build + unit tests. No device/emulator tests.
    - Each command is `{"cwd": "<dir relative to repo root>", "run": "...", "run_windows": "..."}`;
      add `run_windows` when the Windows form differs (e.g. `gradlew.bat` vs `./gradlew`).
+   - **Never hardcode machine-specific absolute paths** (user names, clone locations) in the
+     committed config. Commands run from a worker's worktree, so anything untracked that lives
+     only in the main checkout (a venv, a local SDK copy) must be referenced through a
+     placeholder resolved at run time: `${MAIN_ROOT}` (native path of the main checkout),
+     `${MAIN_ROOT_POSIX}` (forward slashes), `${MAIN_ROOT_WSL}` (`/mnt/c/...`, for `wsl -e` on
+     Windows), `${HOME}`, `${env:NAME}`. Quote them (paths may contain spaces), e.g.
+     `"run": "\"${MAIN_ROOT_POSIX}/ml/.venv/bin/python\" -m pytest tests -q"` with
+     `"run_windows": "wsl -e \"${MAIN_ROOT_WSL}/ml/.venv/bin/python\" -m pytest tests -q"`.
+     `${...}` is reserved for these; shell variables in commands use `$VAR` / `%VAR%`.
+   - Anything that genuinely differs per machine and can't be expressed that way goes in
+     `.claude/dispatcher.local.json` (same shape; dicts merge, lists replace; must be
+     gitignored), never in the committed file. In update mode, convert existing hardcoded
+     absolute paths to placeholders.
    - `exclusive_resources`: only *semantic serialization points*, typically a handful:
      DB schema + migrations, app manifest, dependency/build config, global config/constants
      registries, generated schemas, public API registries. Use real paths from this repo.
@@ -64,7 +77,7 @@ output alone does not mean "ignored".
      (e.g. `local.properties`, `.env`). Check each candidate with `git check-ignore -q <file>`;
      only ignored files are copied (tracked files are already in every worktree).
 
-4. **Gitignore:** ensure `.claude/runtime/` and `.claude/worktrees/` are ignored. Then check
+4. **Gitignore:** ensure `.claude/runtime/`, `.claude/worktrees/` and `.claude/dispatcher.local.json` are ignored. Then check
    whether `.claude/dispatcher.json` itself is ignored (`git check-ignore -q`; `-v` shows which
    rule). If it is, tell the user which rule ignores it and offer the minimal change to commit
    it. A directory rule like `.claude/` must become `.claude/*` (git can't re-include a file
