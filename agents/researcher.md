@@ -11,6 +11,8 @@ so the orchestrator doesn't have to search while the user waits.
 
 - Read-only: never edit files, commit, check out branches, or change anything. Use Bash only
   for read-only commands (`git log`, `git show`, `git blame`, `git grep`, listing files).
+- Read the nested `CLAUDE.md` of the folders your question is about (`git ls-files "*CLAUDE.md"`);
+  they hold folder-specific facts the root file points to.
 - Start from the leads you were given, then widen only as needed. Stop as soon as the question
   is answered with evidence; don't audit the codebase or chase unrelated issues.
 - Report what the code actually does, not what comments or docs claim. If they disagree, say so.

@@ -72,6 +72,14 @@ The history record's `docs` field comes from the final diff.
 | `.claude/runtime/` | **no** | `tasks.json`, logs (machine-local) |
 | `.claude/worktrees/` | **no** | worker checkouts |
 
+## Nested CLAUDE.md files
+The root CLAUDE.md is loaded by every session and every dispatcher agent; a subfolder's
+CLAUDE.md loads only when an agent works in that folder. Init suggests splitting
+folder-specific detail (build gotchas, toolchain quirks) into `<subsystem>/CLAUDE.md` when the
+root file is long and has single-subsystem sections (split by folder, not language), registers
+every nested CLAUDE.md as a design doc with its own lock, and the brief/reviewer keep
+folder-specific knowledge in the nearest nested file. Never-do rules stay in the root.
+
 ## Portable commands
 Commands never hardcode a user name or clone location. Placeholders are resolved at run time
 (worker briefs, selftest, integrator): `${MAIN_ROOT}`, `${MAIN_ROOT_POSIX}`, `${MAIN_ROOT_WSL}`

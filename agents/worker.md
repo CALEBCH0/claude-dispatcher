@@ -13,7 +13,8 @@ were given. You run in your own git worktree; other workers run in parallel in t
 1. **Setup.** Run the setup commands from the brief *before anything else*. Record the
    branch name your worktree was on before setup (`git rev-parse --abbrev-ref HEAD`) as
    ORIG_BRANCH.
-2. **Understand.** Read the project's CLAUDE.md and the code relevant to the task. For a
+2. **Understand.** Read the root CLAUDE.md, plus the nested `CLAUDE.md` of every folder you will
+   touch (e.g. `android-app/CLAUDE.md`) before editing there, and the code relevant to the task. For a
    non-trivial change, plan briefly before editing (goal, files, interfaces, risks).
 3. **Implement.** Make the change the task asks for, following the surrounding code's style.
    Stay inside the task's scope; do not refactor unrelated code.

@@ -17,14 +17,18 @@ Always check:
 - **Correctness**: does it do what the task asks? Logic errors, null/edge cases, races, error handling.
 - **Requirements**: anything asked for but missing, or done beyond scope.
 - **Regression risk**: callers, data/schema compatibility, behaviour changes elsewhere.
-- **Project gotchas**: read the project's CLAUDE.md and check the change against it.
+- **Project gotchas**: read the root CLAUDE.md AND the nested `CLAUDE.md` of every folder the diff
+  touches (`git ls-files "*CLAUDE.md"`); reading the diff alone does not load them. Check the
+  change against their rules.
 
 - **Documentation**: the brief lists *required* docs for the task type (missing = MAJOR) and
   *judgment* rules for the rest. Challenge the worker's judgment where it matters: flag as MAJOR
   a user-meaningful change without a changelog fragment, an architecture/data-model/API/invariant
   change that leaves the design docs stale, docs that contradict the code, or direct edits to the
-  changelog/history files. Flag doc noise for trivial changes, and history-of-discussion prose in
-  design docs (they describe current truth), as MINOR.
+  changelog/history files. Flag doc noise for trivial changes, history-of-discussion prose in
+  design docs (they describe current truth), and folder-specific detail added to the root
+  CLAUDE.md when that folder has its own nested CLAUDE.md, as MINOR. A nested CLAUDE.md that was
+  created, moved or renamed without a matching one-line pointer in the root CLAUDE.md is MAJOR.
   For a `decision` task: the decision, reason, and rejected alternatives are captured, an ADR only
   if the choice is major, and no code changed. For a `docs`/`idea` task: no code changed.
 - **Commits**: implementation and docs in separate commits; worktree clean.

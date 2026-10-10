@@ -385,6 +385,13 @@ def doc_policy(cfg, t):
     if doc.get("design_docs"):
         L.append(f"Design docs in this project: {', '.join(doc['design_docs'])}. Editing one that is an exclusive "
                  "resource you do not hold means reporting BLOCKED like any other resource.")
+        if any(p.replace("\\", "/").count("/") and p.endswith("CLAUDE.md") for p in doc["design_docs"]):
+            L.append("Folder-specific knowledge goes in the nearest nested CLAUDE.md of the folder you changed "
+                     "(e.g. ml/CLAUDE.md for ml/ code), not the root CLAUDE.md; the root holds only "
+                     "cross-cutting facts and never-do rules.")
+    L.append("If you create, move or rename a nested CLAUDE.md, keep its one-line pointer in the root CLAUDE.md "
+             "(path + what it covers) in sync; agents that never open files in that folder rely on it. The root "
+             "CLAUDE.md is usually an exclusive resource: report BLOCKED if you don't hold it.")
     if doc.get("changelog"):
         L += [f"Changelog: never edit `{doc['changelog']}` directly. Write `{doc['fragments_dir']}/{tid}.md` with one "
               f"line per entry, each `<Category>: <user-facing text>`, Category one of "

@@ -17,7 +17,9 @@ output alone does not mean "ignored".
    Never regenerate it from the template. Leave `.claude/runtime/` (task state) untouched; if
    `dispatcher status` shows active tasks, warn that resource renames affect their claims.
    Also ask any step-3 settings question not yet answered (e.g. commit attribution when
-   `.claude/settings.json` has no `attribution` key). Then skip to step 5 (re-check) and step 6.
+   `.claude/settings.json` has no `attribution` key), and run the nested-CLAUDE.md check from
+   step 1 (new nested files missing from `design_docs`/resources; split suggestion if the root
+   file has grown). Then skip to step 5 (re-check) and step 6.
 
 1. **Inspect the repo.** Find the main checkout root (`git rev-parse --show-toplevel`), current
    branch, whether the tree is clean, the build system(s) and where they live (Gradle,
@@ -31,6 +33,25 @@ output alone does not mean "ignored".
    happen to confirm (e.g. a DB version that disagrees with the code). Don't edit CLAUDE.md
    during init; list the conflicts and offer a `--type docs` task to fix them once dispatcher
    mode is on (the orchestrator will see both sets of instructions until then).
+
+   **Nested CLAUDE.md files:** Claude Code loads a subfolder's `CLAUDE.md` only when working in
+   that folder, while the root file is loaded by every session and every dispatcher agent
+   (orchestrator, each worker, reviewer, researcher). So:
+   - List existing nested `CLAUDE.md` files (`git ls-files "*CLAUDE.md"`). Each one belongs in
+     `documentation.design_docs` and gets its own exclusive resource (e.g. `doc_claude_ml` for
+     `ml/CLAUDE.md`). Propose adding any that are missing.
+   - Suggest a split only when it pays off: the root file is long (roughly 150+ lines) AND has
+     sizable sections that apply to a single subsystem folder (e.g. `android-app/`, `ml/`,
+     `backend/`, `apps/web/`). Split by folder boundary, not by language: nested files load by
+     directory. The root keeps what must be known before touching any file: project purpose, a
+     short map, cross-cutting flows, every "never do X" rule, and pointers to the nested files;
+     the nested file gets folder-specific build gotchas, toolchain quirks and conventions. Small
+     or single-module repos keep one file. Offer the split as a `--type docs` task; never do it
+     during init.
+   - Every nested CLAUDE.md needs a one-line pointer in the root (path + what it covers): nested
+     files only load when an agent reads a file in that folder, so the orchestrator, or a reviewer
+     reading only a diff, would otherwise never know they exist. Flag nested files without a
+     pointer, and pointers to files that no longer exist.
 
 2. **Draft `.claude/dispatcher.json`** from `${CLAUDE_PLUGIN_ROOT}/templates/dispatcher.json`:
    - `commands.worker_check`: the fastest meaningful check (compile/typecheck of the main module).
