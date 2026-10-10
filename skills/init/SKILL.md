@@ -16,7 +16,8 @@ output alone does not mean "ignored".
    stale paths that no longer exist, missing keys from the template) as a diff of the JSON.
    Never regenerate it from the template. Leave `.claude/runtime/` (task state) untouched; if
    `dispatcher status` shows active tasks, warn that resource renames affect their claims.
-   Then skip to step 5 (re-check) and step 6.
+   Also ask any step-3 settings question not yet answered (e.g. commit attribution when
+   `.claude/settings.json` has no `attribution` key). Then skip to step 5 (re-check) and step 6.
 
 1. **Inspect the repo.** Find the main checkout root (`git rev-parse --show-toplevel`), current
    branch, whether the tree is clean, the build system(s) and where they live (Gradle,
@@ -73,6 +74,13 @@ output alone does not mean "ignored".
 
 3. **Worktree setup:**
    - `.claude/settings.json`: merge in `{"worktree": {"baseRef": "head"}}` (keep existing keys).
+   - **Commit attribution (ask, don't assume):** Claude Code adds a `Co-Authored-By: Claude`
+     trailer to commits Claude makes (orchestrator, workers) and a line to PR descriptions.
+     Ask the user once: keep it, or hide it for this repo? If hide, merge
+     `{"attribution": {"commit": "", "pr": ""}}` into `.claude/settings.json`. Mention that this
+     file is committed, so it applies on every machine and to anyone else working in the repo,
+     and that it doesn't rewrite existing commits. Skip the question if `attribution` is
+     already set there.
    - `.worktreeinclude` at the repo root: gitignored files that builds need in a fresh checkout
      (e.g. `local.properties`, `.env`). Check each candidate with `git check-ignore -q <file>`;
      only ignored files are copied (tracked files are already in every worktree).
