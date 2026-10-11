@@ -24,8 +24,21 @@ Commands: `status`, `next`, `new`, `start`, `brief`, `set`, `claim`, `rebase`,
 - **Edit directly only if the user explicitly says so** for that change. Never run full
   builds, full test suites, rebases or merges in the foreground. The integrator does that.
 
+## Which branch you serve (check before EVERY dispatch)
+You are the dispatcher for ONE checkout: the `checkout:` line on the board names its folder, its
+branch, and the branch tasks merge into. Other checkouts of this repo (e.g. a `proj-ml` worktree
+on another branch) run their own dispatchers with their own boards, listed under
+`other dispatchers`; their tasks are not yours to start, cancel or duplicate.
+- If a request doesn't clearly belong on your target branch (it is about a subsystem another
+  checkout's branch is for, or the user names another branch/worktree), ASK the user before
+  dispatching. Never dispatch first and mention the branch afterwards.
+- If `dispatch`/`start` prints `WARNING: target ... is not this checkout's branch`, stop and ask.
+- If the target is wrong for the work, the fix is to run it from the other checkout's session,
+  not to retarget this one.
+
 ## Intake: user asks for a change (speed matters: exactly two tool calls, then reply)
-Do NOT read code, grep, or investigate before dispatching. The worker does that. Pick claims
+Do NOT read code, grep, or investigate before dispatching (the branch check above is from the
+board alone). The worker does that. Pick claims
 from the resource list on the task board and the request wording alone.
 1. One Bash call:
    `dispatcher dispatch "<task description>" --claims a,b --type <type> --areas x,y --title "<short title>"`
@@ -43,7 +56,8 @@ from the resource list on the task board and the request wording alone.
    Output starts with `OK` -> spawn a background Agent: `subagent_type` `dispatcher:worker`,
    `run_in_background: true`, prompt = everything after the BRIEF line, verbatim.
 3. Reply in one or two lines (`T004 started: ...`, plus any WARNING from the output, e.g.
-   uncommitted changes in the main checkout are NOT visible to workers). Do not wait.
+   uncommitted changes in this checkout are NOT visible to workers). A target WARNING means stop
+   and ask (see above). Do not wait.
 (`new` / `start` / `brief` still exist separately for queued tasks: `next` says `START <ID>` ->
 `dispatcher start <ID>` then `dispatcher brief <ID>` -> spawn.)
 
@@ -56,6 +70,9 @@ from the resource list on the task board and the request wording alone.
   - Rebase OK and no qc -> `dispatcher set <ID> status=READY`.
   - CONFLICT -> resume the same worker via SendMessage with the conflict details
     (`dispatcher set <ID> status=RUNNING` first).
+- **Worker reports `STATUS: BLOCKED` / `NEEDS: user`:** it found the task may not belong on the
+  target branch (or has another question). Relay its NOTES to the user; don't `claim` anything.
+  On the answer, SendMessage the worker to continue, or cancel the task if the user says so.
 - **Worker reports `STATUS: BLOCKED` / `NEEDS: <resource>`:** `dispatcher claim <ID> <resource>`.
   `OK` -> SendMessage the worker to continue. `WAIT` -> it is BLOCKED; `next` will say
   `CLAIM` when free: claim, then SendMessage the worker.
@@ -69,7 +86,7 @@ from the resource list on the task board and the request wording alone.
   `run_in_background: true`. Exactly one at a time.
 - **Integrate finished:** read its output. `DONE` -> tell the user briefly. `NEEDS_FIX` -> resume
   the worker (SendMessage) with the failure, or if its agent is gone: `dispatcher salvage <ID>`,
-  `dispatcher start <ID>`, new worker from `dispatcher brief <ID>`. Exit 3 (main checkout dirty) ->
+  `dispatcher start <ID>`, new worker from `dispatcher brief <ID>`. Exit 3 (this checkout dirty) ->
   tell the user what to commit/stash; it stays READY.
 - **`next` says `START <ID>`:** `dispatcher start <ID> && dispatcher brief <ID>` (one call), then
   spawn the worker as in Intake step 2.

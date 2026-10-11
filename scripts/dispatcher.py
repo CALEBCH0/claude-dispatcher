@@ -44,13 +44,139 @@ def git(args, cwd, check=True):
     return r
 
 
-def main_root(start=None):
-    """Root of the main checkout, even when called from inside a worktree."""
+WORKER_DIR = "/.claude/worktrees/"  # where Claude Code puts worker checkouts (isolation: worktree)
+
+
+def current_branch(root):
+    return git(["rev-parse", "--abbrev-ref", "HEAD"], root, check=False).stdout.strip()
+
+
+def is_worker_checkout(top):
+    """A dispatcher worker's checkout, as opposed to an orchestrator's (the main checkout or a
+    long-lived worktree the user made for another branch)."""
+    return WORKER_DIR in top.replace("\\", "/") + "/" or current_branch(top).startswith("dispatch/")
+
+
+def orchestrator_root(start=None):
+    """Root of the checkout this dispatcher runs in. Every checkout of the repo (the main one or a
+    long-lived worktree such as `proj-ml` on another branch) is its own dispatcher: own board,
+    config, target branch and venv. Worker checkouts are refused."""
     start = start or os.environ.get("CLAUDE_PROJECT_DIR") or os.getcwd()
-    r = git(["rev-parse", "--path-format=absolute", "--git-common-dir"], start, check=False)
+    r = git(["rev-parse", "--show-toplevel"], start, check=False)
     if r.returncode != 0:
         raise SystemExit(f"error: {start} is not inside a git repository")
-    return os.path.normpath(os.path.dirname(r.stdout.strip()))
+    top = os.path.normpath(r.stdout.strip())
+    if is_worker_checkout(top):
+        raise SystemExit(f"error: {top} is a dispatcher worker checkout; run from the orchestrator's "
+                         "checkout or pass --root")
+    return top
+
+
+def git_common_dir(root):
+    return os.path.normpath(git(["rev-parse", "--path-format=absolute", "--git-common-dir"], root).stdout.strip())
+
+
+def primary_root(root):
+    """The repo's original checkout (the one holding the real .git), whichever checkout `root` is."""
+    return os.path.dirname(git_common_dir(root))
+
+
+def worktrees(root):
+    """[(path, branch)] for every checkout of this repo; branch is '' when detached."""
+    out, cur = [], {}
+    for line in git(["worktree", "list", "--porcelain"], root).stdout.splitlines() + [""]:
+        if line.strip():
+            k, _, v = line.partition(" ")
+            cur[k] = v
+            continue
+        if cur.get("worktree"):
+            out.append((os.path.normpath(cur["worktree"]), cur.get("branch", "").replace("refs/heads/", "", 1)))
+        cur = {}
+    return out
+
+
+def same_path(a, b):
+    return os.path.normcase(os.path.normpath(a)) == os.path.normcase(os.path.normpath(b))
+
+
+def checked_out_elsewhere(root, branch):
+    """Path of another checkout that has `branch` checked out (git won't move it from here)."""
+    return next((p for p, b in worktrees(root) if b == branch and not same_path(p, root)), None)
+
+
+def other_dispatchers(root):
+    """[(path, branch, active task count)] for the other checkouts that run a dispatcher."""
+    out = []
+    for p, b in worktrees(root):
+        if same_path(p, root) or not os.path.isdir(p) or is_worker_checkout(p):
+            continue
+        try:
+            with open(paths(p)["tasks"], encoding="utf-8") as f:
+                tasks = json.load(f)["tasks"].values()
+        except (OSError, ValueError, KeyError):
+            continue
+        out.append((p, b or "(detached)", sum(t["status"] not in TERMINAL for t in tasks)))
+    return out
+
+
+def acquire_lock(path, what):
+    """O_EXCL lock file; one older than 60s is from a killed process and is broken."""
+    deadline = time.time() + 15
+    while True:
+        try:
+            fd = os.open(path, os.O_CREAT | os.O_EXCL | os.O_WRONLY)
+            os.write(fd, str(os.getpid()).encode())
+            os.close(fd)
+            return
+        except FileExistsError:
+            try:
+                if time.time() - os.path.getmtime(path) > 60:
+                    os.remove(path)
+                    continue
+            except FileNotFoundError:
+                continue
+            if time.time() > deadline:
+                raise SystemExit(f"error: {what} is locked by another dispatcher process")
+            time.sleep(0.2)
+
+
+def release_lock(path):
+    try:
+        os.remove(path)
+    except FileNotFoundError:
+        pass
+
+
+def next_task_id(root, board_next):
+    """Allocate a task number unique across every checkout's board: task branches
+    (`dispatch/T031`) live in the repo's shared refs, so two boards must never reuse a number.
+    The counter lives in the shared git dir, seeded from all existing boards and task branches."""
+    d = os.path.join(git_common_dir(root), "dispatcher")
+    os.makedirs(d, exist_ok=True)
+    p, lock = os.path.join(d, "next_id"), os.path.join(d, "next_id.lock")
+    acquire_lock(lock, "the task id counter")
+    try:
+        try:
+            with open(p, encoding="utf-8") as f:
+                n = int(f.read().strip())
+        except (OSError, ValueError):
+            n = 1
+            for wt, _ in worktrees(root):
+                try:
+                    with open(paths(wt)["tasks"], encoding="utf-8") as f:
+                        n = max(n, int(json.load(f)["next_id"]))
+                except (OSError, ValueError, KeyError):
+                    pass
+            for ref in git(["for-each-ref", "--format=%(refname:short)", "refs/heads/dispatch/"], root).stdout.split():
+                m = re.match(r"dispatch/T(\d+)$", ref)
+                if m:
+                    n = max(n, int(m.group(1)) + 1)
+        n = max(n, board_next)
+        with open(p, "w", encoding="utf-8") as f:
+            f.write(str(n + 1))
+        return n
+    finally:
+        release_lock(lock)
 
 
 def paths(root):
@@ -77,9 +203,15 @@ def load_config(root):
     with open(p, encoding="utf-8") as f:
         cfg = json.load(f)
     local = os.path.join(root, ".claude", "dispatcher.local.json")  # gitignored, machine-specific
+    inherited = not os.path.exists(local)
+    if inherited:  # a new worktree uses the primary checkout's machine settings until it has its own
+        local = os.path.join(primary_root(root), ".claude", "dispatcher.local.json")
     if os.path.exists(local):
         with open(local, encoding="utf-8") as f:
-            cfg = deep_merge(cfg, json.load(f))
+            over = json.load(f)
+        if inherited:
+            over.pop("target_branch", None)  # the target is per checkout, never inherited
+        cfg = deep_merge(cfg, over)
     cfg.setdefault("max_workers", 4)
     cfg.setdefault("target_branch", "current")
     cfg.setdefault("commands", {})
@@ -145,29 +277,10 @@ class State:
                 os.replace(tmp, self.p["tasks"])
         finally:
             if self.write:
-                try:
-                    os.remove(self.p["lock"])
-                except FileNotFoundError:
-                    pass
+                release_lock(self.p["lock"])
 
     def _lock(self):
-        deadline = time.time() + 15
-        while True:
-            try:
-                fd = os.open(self.p["lock"], os.O_CREAT | os.O_EXCL | os.O_WRONLY)
-                os.write(fd, str(os.getpid()).encode())
-                os.close(fd)
-                return
-            except FileExistsError:
-                try:
-                    if time.time() - os.path.getmtime(self.p["lock"]) > 60:
-                        os.remove(self.p["lock"])  # stale lock from a killed process
-                        continue
-                except FileNotFoundError:
-                    continue
-                if time.time() > deadline:
-                    raise SystemExit("error: tasks.json is locked by another dispatcher process")
-                time.sleep(0.2)
+        acquire_lock(self.p["lock"], "tasks.json")
 
     @property
     def tasks(self):
@@ -294,9 +407,13 @@ def blockers(st, cfg, task):
 def resolve_target(root, cfg):
     tb = cfg["target_branch"]
     if tb == "current":
-        tb = git(["rev-parse", "--abbrev-ref", "HEAD"], root).stdout.strip()
+        tb = current_branch(root)
         if tb == "HEAD":
-            raise SystemExit("error: main checkout is on a detached HEAD; check out a branch first")
+            raise SystemExit(f"error: {root} is on a detached HEAD; check out a branch first")
+    elsewhere = checked_out_elsewhere(root, tb)
+    if elsewhere:
+        raise SystemExit(f"error: target branch {tb} is checked out in {elsewhere}; tasks for it must "
+                         "run from the dispatcher in that checkout")
     return tb
 
 
@@ -324,8 +441,9 @@ def cmd_new(a, root):
     if backlog and not BACKLOG_ID.match(backlog):
         raise SystemExit(f"error: --backlog must look like B007, got {a.backlog!r}")
     with State(root) as st:
-        tid = f"T{st.data['next_id']:03d}"
-        st.data["next_id"] += 1
+        n = next_task_id(root, st.data["next_id"])
+        tid = f"T{n:03d}"
+        st.data["next_id"] = n + 1
         st.tasks[tid] = {
             "id": tid, "title": a.title or a.desc.splitlines()[0][:80], "desc": a.desc,
             "type": types, "areas": areas,
@@ -351,14 +469,24 @@ def cmd_start(a, root):
             print(f"WAIT {t['id']}: " + "; ".join(why))
             return
         target = resolve_target(root, cfg)
+        for c in cfg["commands"].get("worker_check", []):
+            missing = missing_program(cmd_for_os(c, root))
+            if missing:
+                raise SystemExit(f"error: worker_check program not found: {missing}; create the venv / "
+                                 f"install the tool in {root} first (never copy a venv from another checkout)")
         if t["status"] == "QUEUED":
             t["target"] = target
             t["base_commit"] = git(["rev-parse", target], root).stdout.strip()
         set_status(t, "RUNNING")
-        print(f"OK {t['id']} RUNNING target={t['target']} base={t['base_commit'][:10]}")
+        branch = current_branch(root)
+        print(f"OK {t['id']} RUNNING checkout={root} branch={branch} target={t['target']} "
+              f"base={t['base_commit'][:10]}")
+        if t["target"] != branch:
+            print(f"WARNING: target {t['target']} is not this checkout's branch {branch}; "
+                  "confirm with the user that the task belongs there.")
         dirty = main_dirty(root)
         if dirty:
-            print(f"WARNING: main checkout has {len(dirty)} uncommitted change(s); "
+            print(f"WARNING: this checkout has {len(dirty)} uncommitted change(s); "
                   "the worker starts from the last commit and will NOT see them.")
 
 
@@ -377,7 +505,13 @@ def cmd_brief(a, root):
         L.append(f"Put your worktree on the task branch at the correct base commit. Run:\n"
                  f"    git checkout -B {t['branch']} {t['base_commit']}")
     L.append("Report the branch name Claude Code originally created for this worktree as ORIG_BRANCH.")
-    L += ["", f"Target branch: `{t['target']}` (never commit to it or touch the main checkout)", "",
+    L += ["", f"Target branch: `{t['target']}` (never commit to it or touch the orchestrator's checkout `{root}`)",
+          "", "## Branch check (ALWAYS, after setup and before editing anything)",
+          f"Confirm `git rev-parse --abbrev-ref HEAD` prints `{t['branch']}`. This task merges into "
+          f"`{t['target']}`. If the task looks like it belongs on a different branch (it is about code or "
+          "folders that don't exist here, or its wording names another branch, worktree or subsystem that "
+          "this branch isn't for), do not edit anything: report `STATUS: BLOCKED` with `NEEDS: user` and "
+          "your question in NOTES. Never work around it.", "",
           "Paths below are relative to the repo root: `CLAUDE.md` means only the root file, "
           "`ml/CLAUDE.md` only that one, `**/` means any folder.", "",
           "## Exclusive resources you hold"]
@@ -499,6 +633,50 @@ def wsl_path(p):
     return p.replace("\\", "/")
 
 
+def missing_program(cmd):
+    """The command's program when it is an absolute path that doesn't exist (typically a venv not
+    created in this checkout yet), else None. Otherwise the shell fails cryptically or a bare
+    `python` elsewhere silently runs against system packages. `wsl -e /mnt/c/...` is followed."""
+    toks = [t.strip('"') for t in re.findall(r'"[^"]*"|\S+', cmd.strip())]
+    if len(toks) >= 3 and toks[0].lower() in ("wsl", "wsl.exe") and toks[1] in ("-e", "--exec"):
+        prog = toks[2]
+        m = re.match(r"/mnt/([a-zA-Z])(/.*)?$", prog)
+        if os.name == "nt":
+            if not m:
+                return None  # a path inside the WSL filesystem; can't check from Windows
+            prog = f"{m.group(1).upper()}:" + (m.group(2) or "/").replace("/", "\\")
+    elif toks:
+        prog = toks[0]
+    else:
+        return None
+    drive_abs = re.match(r"^[A-Za-z]:[\\/]", prog)
+    if not (drive_abs or (os.name != "nt" and prog.startswith("/"))):
+        return None
+    exts = [""] + (os.environ.get("PATHEXT", ".EXE;.BAT;.CMD").lower().split(";") if os.name == "nt" else [])
+    return None if any(os.path.exists(prog + e) for e in exts) else prog
+
+
+PY_MARKERS = re.compile(r"^(pyproject\.toml|setup\.py|requirements.*\.txt)$")
+
+
+def venv_hints(root, cfg):
+    """One line per folder (root + every configured command's cwd) that has Python dependency
+    files but no virtualenv. The orchestrator asks the user; nothing is created automatically."""
+    dirs = {"."} | {c.get("cwd", ".") for cs in cfg["commands"].values() for c in cs}
+    out = []
+    for rel in sorted(dirs):
+        d = os.path.normpath(os.path.join(root, rel))
+        if not os.path.isdir(d):
+            continue
+        names = sorted(os.listdir(d))
+        marker = next((n for n in names if PY_MARKERS.match(n)), None)
+        if marker and not any(os.path.isfile(os.path.join(d, n, "pyvenv.cfg")) for n in names):
+            out.append(f"No virtualenv in {d} but {marker} exists. Ask the user whether to create one "
+                       "(`uv venv && uv sync` or `uv pip install -r <file>`; else `python -m venv .venv` + pip). "
+                       "Never copy a venv from another checkout.")
+    return out
+
+
 PLACEHOLDER = re.compile(r"\$\{(env:)?([A-Za-z_][A-Za-z0-9_]*)\}")
 
 
@@ -515,6 +693,12 @@ def expand(cmd, root):
             if v is None:
                 raise SystemExit(f"error: command uses ${{env:{m.group(2)}}} but it is not set: {cmd}")
             return v
+        # MAIN_ROOT = this orchestrator's checkout (own venv); PRIMARY_ROOT = the repo's original
+        # checkout, for untracked things that exist only there (e.g. a local SDK copy).
+        if m.group(2).startswith("PRIMARY_ROOT") and "PRIMARY_ROOT" not in values:
+            pr = primary_root(root)
+            values.update({"PRIMARY_ROOT": pr, "PRIMARY_ROOT_POSIX": pr.replace("\\", "/"),
+                           "PRIMARY_ROOT_WSL": wsl_path(pr)})
         if m.group(2) not in values:
             raise SystemExit(f"error: unknown placeholder ${{{m.group(2)}}} in: {cmd} "
                              f"(known: {', '.join(values)}, env:NAME)")
@@ -546,7 +730,7 @@ def commit_trailers(t):
 
 def cmd_for_os(c, root):
     """The command for this platform (`run_windows` on Windows, else `run`), placeholders resolved.
-    `root` is the MAIN checkout (where untracked things like venvs live), not a worktree."""
+    `root` is the orchestrator's checkout (where untracked things like its venv live), not a worker's."""
     return expand(c.get("run_windows", c["run"]) if os.name == "nt" else c["run"], root)
 
 
@@ -778,6 +962,15 @@ def cmd_status(a, root):
     if a.json:
         print(json.dumps(ts, indent=2))
         return
+    try:
+        target = resolve_target(root, cfg)
+    except SystemExit as e:
+        target = f"? ({e})"
+    print(f"checkout: {root} (branch {current_branch(root)}; tasks merge into {target})")
+    others = other_dispatchers(root)
+    if others:
+        print("other dispatchers (separate boards; not yours to start, cancel or duplicate): "
+              + "; ".join(f"{p} ({b}, {n} active)" for p, b, n in others))
     active = [t for t in ts if t["status"] not in TERMINAL or a.all]
     if not active:
         print("no active tasks")
@@ -837,13 +1030,15 @@ def cmd_dispatch(a, root):
 
 
 def cmd_selftest(a, root):
-    """Run worker_check (and integration_check unless --quick) in the main checkout, the same
+    """Run worker_check (and integration_check unless --quick) in this checkout, the same
     way the integrator runs them. For init and for diagnosing a broken build environment."""
     sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
     import integrate
     cfg = load_config(root)
     for w in lint_patterns(cfg, root):
         print(f"WARN {w}")
+    for h in venv_hints(root, cfg):
+        print(f"WARN {h}")
     kinds = ["worker_check"] + ([] if a.quick else ["integration_check"])
     ok_all = True
     for kind in kinds:
@@ -857,7 +1052,7 @@ def cmd_selftest(a, root):
         ok_all &= ok
     dirty = main_dirty(root)
     if dirty:
-        print(f"note: main checkout has {len(dirty)} uncommitted change(s); results reflect them, "
+        print(f"note: this checkout has {len(dirty)} uncommitted change(s); results reflect them, "
               "but workers will start from the last commit")
     sys.exit(0 if ok_all else 1)
 
@@ -875,7 +1070,7 @@ def main():
         except (AttributeError, ValueError):
             pass
     ap = argparse.ArgumentParser(prog="dispatcher")
-    ap.add_argument("--root", help="repo root (default: main checkout of cwd)")
+    ap.add_argument("--root", help="orchestrator checkout (default: the checkout of $CLAUDE_PROJECT_DIR or cwd)")
     sp = ap.add_subparsers(dest="cmd", required=True)
 
     for name in ("new", "dispatch"):
@@ -900,7 +1095,7 @@ def main():
     p = sp.add_parser("selftest"); p.add_argument("--quick", action="store_true", help="worker_check only")
 
     a = ap.parse_args()
-    root = os.path.normpath(a.root) if a.root else main_root()
+    root = os.path.normpath(a.root) if a.root else orchestrator_root()
     handler = globals()["cmd_" + a.cmd.replace("-", "_")]
     try:
         handler(a, root)

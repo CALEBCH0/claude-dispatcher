@@ -107,9 +107,34 @@ same-named files in subfolders uncovered.
 ## Portable commands
 Commands never hardcode a user name or clone location. Placeholders are resolved at run time
 (worker briefs, selftest, integrator): `${MAIN_ROOT}`, `${MAIN_ROOT_POSIX}`, `${MAIN_ROOT_WSL}`
-(`/mnt/c/...`), `${HOME}`, `${env:NAME}`. `MAIN_ROOT` is always the main checkout, so untracked
-things that live only there (e.g. a venv) work from worker worktrees. `run` is the POSIX form,
-`run_windows` the Windows form. Unknown placeholders or unset env vars fail loudly.
+(`/mnt/c/...`), `${PRIMARY_ROOT}` (+ `_POSIX`/`_WSL`), `${HOME}`, `${env:NAME}`. `MAIN_ROOT` is
+the orchestrator's own checkout, so untracked things that live there (its venv) work from worker
+worktrees; `PRIMARY_ROOT` is the repo's original checkout, for things that exist only there (e.g.
+a local SDK copy). `run` is the POSIX form, `run_windows` the Windows form. Unknown placeholders
+or unset env vars fail loudly, and so does a command whose absolute program path doesn't exist
+(e.g. a venv not created yet): `start` refuses, checks fail with the path, instead of silently
+running another Python.
+
+## Several dispatchers (one per checkout)
+Each checkout of the repo (the main one or a worktree you made for a long-lived branch) is its own
+dispatcher, with its own board and locks (`<checkout>/.claude/runtime/`), config and
+`dispatcher.local.json`, target branch (`"current"` = that checkout's branch), merges and venv.
+```
+git worktree add ../proj-ml v1-ml     # then start Claude in ../proj-ml
+```
+- Create the new checkout's venv there (session start reminds you when `requirements*.txt` /
+  `pyproject.toml` exist without one). Never copy a venv: it holds absolute paths.
+- A checkout without its own `dispatcher.local.json` uses the primary checkout's, minus `target_branch`.
+- Task IDs stay unique across checkouts (counter in `.git/dispatcher/next_id`), since task branches
+  share the repo's refs. `status` lists the other dispatchers so sessions don't take each other's work.
+- Locks don't span checkouts: two branches may edit the same file; that conflict surfaces when
+  you merge the branches, like any two branches.
+- A target branch checked out in another checkout is refused (`start`, `integrate`): run that work
+  from that checkout's session.
+- Orchestrator and workers both check the branch: a request or task that looks like it belongs on
+  another branch is put to the user (`NEEDS: user`) instead of being merged.
+- Upgrading from a shared board (≤0.9): tasks other checkouts created on the primary board stay
+  there; finish or cancel them from the primary checkout's session.
 
 ## Use
 ```
@@ -121,7 +146,7 @@ Requires `python` (3.8+, stdlib only) and `git` on PATH.
 ## Notes / limits
 - Workers branch from the task's recorded base commit (`git checkout -B dispatch/<ID> <base>`),
   so correctness doesn't depend on `worktree.baseRef`; the setting just avoids a wasted checkout.
-- Uncommitted changes in the main checkout are invisible to workers; `start` warns.
+- Uncommitted changes in the orchestrator's checkout are invisible to workers; `start` warns.
 - Background agents die with the session. After a restart, `RUNNING` becomes `INTERRUPTED`;
   `salvage` commits WIP and frees the branch for a new worker.
 - Lock discipline is by protocol plus a hard check at integration (a diff touching an

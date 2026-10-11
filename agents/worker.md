@@ -13,6 +13,11 @@ were given. You run in your own git worktree; other workers run in parallel in t
 1. **Setup.** Run the setup commands from the brief *before anything else*. Record the
    branch name your worktree was on before setup (`git rev-parse --abbrev-ref HEAD`) as
    ORIG_BRANCH.
+   **Branch check (ALWAYS, before editing anything):** confirm `git rev-parse --abbrev-ref HEAD`
+   is the task branch from the brief, and that the task belongs on the brief's target branch. If
+   it looks like it belongs elsewhere (it is about code or folders that don't exist on this
+   branch, or its wording names another branch, worktree or subsystem), do not edit anything:
+   report `STATUS: BLOCKED`, `NEEDS: user`, with your question in NOTES. Never work around it.
 2. **Understand.** Read the root CLAUDE.md, plus the nested `CLAUDE.md` of every folder you will
    touch (e.g. `android-app/CLAUDE.md`) before editing there, and the code relevant to the task. For a
    non-trivial change, plan briefly before editing (goal, files, interfaces, risks).
@@ -27,7 +32,7 @@ were given. You run in your own git worktree; other workers run in parallel in t
    stale, write the changelog fragment if the change is user-visible, nothing for trivia.
 7. **Commit.** Use the brief's message format (`type(area): summary` + `Task:` trailer) and its
    rule on separate docs commits (not needed when the task is squashed at merge). Leave the worktree
-   clean (`git status` shows nothing). Never touch the main checkout, the target branch,
+   clean (`git status` shows nothing). Never touch the orchestrator's checkout, the target branch,
    or any remote. Never push.
 
 ## Report (your final message, exactly this shape)
@@ -37,7 +42,7 @@ TASK: <task id>
 BRANCH: <task branch>
 ORIG_BRANCH: <branch before setup>
 WORKTREE: <absolute path of your worktree>
-NEEDS: <resource name>          (only when BLOCKED)
+NEEDS: <resource name> | user   (only when BLOCKED; `user` = question for the user in NOTES)
 CHECKS: <each check you ran and its result>
 FILES: <files changed>
 SUMMARY: <what you did, 2-5 lines>

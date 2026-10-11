@@ -21,10 +21,15 @@ output alone does not mean "ignored".
    step 1 (new nested files missing from `design_docs`/resources; split suggestion if the root
    file has grown). Then skip to step 5 (re-check) and step 6.
 
-1. **Inspect the repo.** Find the main checkout root (`git rev-parse --show-toplevel`), current
-   branch, whether the tree is clean, the build system(s) and where they live (Gradle,
-   npm/pnpm, Python, CMake, Cargo, Go...), and existing test/typecheck/lint commands. Read
-   CLAUDE.md if present.
+1. **Inspect the repo.** Find this checkout's root (`git rev-parse --show-toplevel`; it may be a
+   worktree for another branch, which gets its own dispatcher), current branch, whether the tree
+   is clean, the build system(s) and where they live (Gradle, npm/pnpm, Python, CMake, Cargo,
+   Go...), and existing test/typecheck/lint commands. Read CLAUDE.md if present.
+
+   **Python environment:** if a folder the commands use has `requirements*.txt` / `pyproject.toml`
+   / `setup.py` but no virtualenv in this checkout, ask whether to create one (`uv venv && uv
+   sync` / `uv pip install -r`, else `python -m venv .venv` + pip). Never point commands at
+   another checkout's venv or copy one.
 
    **CLAUDE.md conflicts:** look for instructions that contradict dispatcher mode: telling the
    main session to implement directly, to delegate to specific subagents (check that any named
@@ -60,10 +65,12 @@ output alone does not mean "ignored".
      add `run_windows` when the Windows form differs (e.g. `gradlew.bat` vs `./gradlew`).
    - **Never hardcode machine-specific absolute paths** (user names, clone locations) in the
      committed config. Commands run from a worker's worktree, so anything untracked that lives
-     only in the main checkout (a venv, a local SDK copy) must be referenced through a
-     placeholder resolved at run time: `${MAIN_ROOT}` (native path of the main checkout),
-     `${MAIN_ROOT_POSIX}` (forward slashes), `${MAIN_ROOT_WSL}` (`/mnt/c/...`, for `wsl -e` on
-     Windows), `${HOME}`, `${env:NAME}`. Quote them (paths may contain spaces), e.g.
+     only in the orchestrator's checkout (its venv) must be referenced through a placeholder
+     resolved at run time: `${MAIN_ROOT}` (native path of the orchestrator's checkout: the main
+     one, or the worktree whose session runs this dispatcher), `${MAIN_ROOT_POSIX}` (forward
+     slashes), `${MAIN_ROOT_WSL}` (`/mnt/c/...`, for `wsl -e` on Windows), `${PRIMARY_ROOT}` (+
+     `_POSIX`/`_WSL`: the repo's original checkout, only for things that exist solely there, such
+     as a local SDK copy), `${HOME}`, `${env:NAME}`. Quote them (paths may contain spaces), e.g.
      `"run": "\"${MAIN_ROOT_POSIX}/ml/.venv/bin/python\" -m pytest tests -q"` with
      `"run_windows": "wsl -e \"${MAIN_ROOT_WSL}/ml/.venv/bin/python\" -m pytest tests -q"`.
      `${...}` is reserved for these; shell variables in commands use `$VAR` / `%VAR%`.
@@ -130,13 +137,13 @@ output alone does not mean "ignored".
    - `python "${CLAUDE_PLUGIN_ROOT}/scripts/dispatcher.py" status` (config parses).
    - `python "${CLAUDE_PLUGIN_ROOT}/scripts/dispatcher.py" selftest`, run with the Bash tool and
      `run_in_background: true` since a full build can take minutes. It runs `worker_check` and
-     `integration_check` in the main checkout exactly as the integrator does. Report PASS/FAIL per
+     `integration_check` in this checkout exactly as the integrator does. Report PASS/FAIL per
      check. On FAIL, read the log tail and diagnose: missing toolchain on PATH (e.g. `JAVA_HOME`
      unset while Android Studio's bundled JDK exists, `node`/`python` not found), a build that is
      already broken on the current branch, or a wrong command. Every code task's integration
      will fail the same way until it's fixed, so say so plainly. Machine setup (env vars,
      installs) is the user's to do; repo problems can become the first dispatcher tasks.
-   - A selftest pass with uncommitted changes in the main checkout reflects those changes, not
+   - A selftest pass with uncommitted changes in this checkout reflects those changes, not
      the last commit the workers will start from; mention that if the tree is dirty.
 
 6. Tell the user: commit the new/changed files (workers start from the last commit and can't

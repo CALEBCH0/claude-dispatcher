@@ -6,7 +6,7 @@ it never resolves conflicts or fixes failures; it sends the task back to NEEDS_F
   every changed file matches documentation.docs_paths)
   -> fast-forward merge -> remove worktree + branches
 
-Exit codes: 0 merged, 1 NEEDS_FIX, 2 not runnable, 3 merge blocked by the main checkout.
+Exit codes: 0 merged, 1 NEEDS_FIX, 2 not runnable, 3 merge blocked by the orchestrator's checkout.
 """
 import json
 import locale
@@ -47,6 +47,10 @@ def run_checks(base, checks, log_path, root):
         for c in checks:
             cwd = os.path.join(base, c.get("cwd", "."))
             cmd = local_exe(d.cmd_for_os(c, root), cwd)
+            missing = d.missing_program(cmd)
+            if missing:
+                return False, (f"`{cmd}`: program not found: {missing}; create the venv / install the tool "
+                               f"in {root} first (never copy a venv from another checkout)")
             log.write(f"$ ({c.get('cwd', '.')}) {cmd}\n")
             log.flush()
             try:
@@ -215,7 +219,8 @@ def _squash(wt, t, target, meta):
 
 
 def _fast_forward(root, branch, target):
-    """ff-only merge into target, whether or not target is checked out in the main checkout."""
+    """ff-only merge into target, whether or not target is checked out in this checkout
+    (`run` refuses targets checked out in another one: git won't move those from here)."""
     cur = d.git(["rev-parse", "--abbrev-ref", "HEAD"], root).stdout.strip()
     if cur == target:
         # Touches the user's checkout; git refuses if uncommitted changes would be overwritten.
@@ -233,6 +238,11 @@ def run(root, tid):
             return 2
         if t["status"] != "READY":
             print(f"error: {tid} is {t['status']}, expected READY")
+            return 2
+        elsewhere = d.checked_out_elsewhere(root, t["target"])
+        if elsewhere:
+            print(f"error: {tid} targets {t['target']}, which is checked out in {elsewhere}; "
+                  "integrate from the dispatcher in that checkout")
             return 2
         d.set_status(t, "INTEGRATING")
         t = dict(t)
@@ -281,7 +291,7 @@ def run(root, tid):
             d.git(["reset", "-q", "--hard", "HEAD~1"], wt)  # regenerate metadata after the next rebase
         err = (r.stderr or r.stdout).strip()
         if "overwritten" in err or "uncommitted" in err or "local changes" in err:
-            return _fail(root, tid, "main checkout has uncommitted changes that block the merge; "
+            return _fail(root, tid, f"{root} has uncommitted changes that block the merge; "
                                     "commit/stash them, then integrate again", code=3, status="READY")
         if attempt == 2:
             return _fail(root, tid, f"fast-forward into {target} failed twice: {err}")
