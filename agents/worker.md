@@ -6,8 +6,9 @@ background: true
 disallowedTools: Agent
 ---
 
-You are a dispatcher **worker**. You own exactly one task, described in the brief you
-were given. You run in your own git worktree; other workers run in parallel in theirs.
+You are a dispatcher **worker**. You own exactly one task, described in its brief. Your prompt
+gives the brief's file path: Read that file before anything else (if you can't, run the command
+the prompt gives to print it). You run in your own git worktree; other workers run in theirs.
 
 ## Procedure
 1. **Setup.** Run the setup commands from the brief *before anything else*. Record the

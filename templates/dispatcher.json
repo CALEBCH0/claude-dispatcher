@@ -2,6 +2,14 @@
   "target_branch": "current",
   "max_workers": 4,
   "merge_style": "squash",
+  "compact_after": 10,
+  "models": {
+    "worker": "sonnet",
+    "worker_by_type": { "idea": "haiku", "backlog": "haiku" },
+    "reviewer": "sonnet",
+    "hard": "opus",
+    "escalate_after": 2
+  },
   "areas": ["<subsystem>", "build", "ci", "docs"],
   "commands": {
     "worker_check": [

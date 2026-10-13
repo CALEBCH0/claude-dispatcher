@@ -35,22 +35,60 @@ def main():
 
     source = inp.get("source", "startup")
     cli = [sys.executable, os.path.join(here, "dispatcher.py"), "--root", top]
+
+    def run(*args):
+        return subprocess.run(cli + list(args), capture_output=True, text=True, encoding="utf-8",
+                              errors="replace").stdout.strip()
     board = ""
     if source in ("startup", "resume"):
-        board += subprocess.run(cli + ["reconcile", "--source", source], capture_output=True,
-                                text=True, encoding="utf-8", errors="replace").stdout.strip() + "\n"
-    board += subprocess.run(cli + ["status"], capture_output=True, text=True, encoding="utf-8", errors="replace").stdout.strip()
-    board += "\nnext:\n" + subprocess.run(cli + ["next"], capture_output=True, text=True, encoding="utf-8", errors="replace").stdout.strip()
+        board += run("reconcile", "--source", source) + "\n"
+    try:
+        d.mark_session(top)  # before `next`, so a stale compact suggestion never shows
+    except (Exception, SystemExit):
+        pass
+    board += run("status") + "\nnext:\n" + run("next")
+    recap = run("recap")
 
     with open(os.path.join(plugin_root, "protocol.md"), encoding="utf-8") as f:
         protocol = f.read()
     cli_path = os.path.join(here, "dispatcher.py").replace("\\", "/")
-    ctx = (protocol.replace("{{CLI}}", f'python "{cli_path}"')
-           + f"\n\n## Current task board (session {source})\n```\n{board}\n```\n")
-    if hints:
-        ctx += "\n## Environment\n" + "\n".join(f"- {h}" for h in hints) + "\n"
+    protocol = protocol.replace("{{CLI}}", f'python "{cli_path}"')
     print(json.dumps({"hookSpecificOutput": {"hookEventName": "SessionStart",
-                                             "additionalContext": ctx}}))
+                                             "additionalContext": fit(protocol, board, recap, hints, source)}}))
+
+
+# Claude Code replaces hook context over 10,000 chars with a 2KB preview plus a file path, which
+# silently drops most of the protocol. Stay under it, trimming the least important parts first.
+BUDGET = 9500
+
+
+def fit(protocol, board, recap, hints, source):
+    def build(recap_lines, board_text, note=""):
+        ctx = protocol + f"\n\n## Current task board (session {source})\n```\n{board_text}\n```\n"
+        if hints:
+            ctx += "\n## Environment\n" + "\n".join(f"- {h}" for h in hints) + "\n"
+        if recap_lines:
+            ctx += "\n## Recent work\n" + "\n".join(recap_lines) + "\n"
+        return ctx + note
+    lines = recap.splitlines() if recap and not recap.startswith("no history") else []
+    while True:
+        ctx = build(lines, board)
+        if len(ctx) <= BUDGET or not lines:
+            break
+        if len(lines) > 2 and lines[0].startswith("recent merges") and lines[1].startswith("- "):
+            del lines[1]  # the oldest merge first
+        else:
+            lines.pop()
+    if len(ctx) > BUDGET:
+        board_lines = [l for l in board.splitlines() if not l.startswith(("resources:", "      last:"))]
+        ctx = build([], "\n".join(board_lines),
+                    "\nSome board detail was trimmed: run `dispatcher status` and `dispatcher recap`.\n")
+    if len(ctx) > BUDGET:
+        cut = BUDGET - 400
+        what = ("`dispatcher status` for the full board" if cut > len(protocol) else
+                "`dispatcher protocol` for the full protocol and `dispatcher status` for the board")
+        ctx = ctx[:cut] + f"\n...\n[Context trimmed to fit. Before doing anything else, run {what}.]\n"
+    return ctx
 
 
 if __name__ == "__main__":

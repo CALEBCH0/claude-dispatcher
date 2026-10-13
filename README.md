@@ -15,7 +15,8 @@ YOU -> ORCHESTRATOR (main session, dispatch only)
 ## Pieces
 | Path | Role |
 |---|---|
-| `hooks/hooks.json` + `scripts/session_start.py` | Injects `protocol.md` + the live task board into the **main** session on startup/resume/clear/compact, only in repos with `.claude/dispatcher.json`. Silent in subagents and worktree sessions. On startup/resume it reconciles state (dead workers -> `INTERRUPTED`). |
+| `hooks/hooks.json` + `scripts/session_start.py` | Injects `protocol.md` + the live task board + recent work into the **main** session on startup/resume/clear/compact, only in repos with `.claude/dispatcher.json`, kept under Claude Code's 10,000-char hook limit (beyond it the text is replaced by a 2KB preview). Silent in subagents and worker checkouts. On startup/resume it reconciles state (dead workers -> `INTERRUPTED`). |
+| `protocol/*.md` | Reference topics the orchestrator reads on demand (`dispatcher protocol knowledge|mail|recovery`), keeping the always-loaded protocol small. |
 | `scripts/dispatcher.py` (`bin/dispatcher`) | State machine + lock scheduler. Atomic writes, file lock. |
 | `scripts/integrate.py` | The integrator. Never resolves conflicts or fixes failures; sends the task back to `NEEDS_FIX`. |
 | `agents/worker.md` | `isolation: worktree`, `background: true`, no Agent tool. |
@@ -136,12 +137,56 @@ git worktree add ../proj-ml v1-ml     # then start Claude in ../proj-ml
 - Upgrading from a shared board (≤0.9): tasks other checkouts created on the primary board stay
   there; finish or cancel them from the primary checkout's session.
 
+## Cost
+The orchestrator re-reads its whole conversation on every request, so it dominates cost. v0.11:
+- **Brief files.** `start`/`dispatch` write the brief to `.claude/runtime/briefs/<ID>.md` and print
+  only `SPAWN worker <ID> model=<m>` + a short pointer prompt; worker and reviewer read the file.
+- **One call per event.** `worker-done`, `review <ID> pass|revise|block`, `integrate` record the
+  event, move the task on, and print what to do plus a `next:` block.
+- **Models.** Discussion and decisions stay on the session's model (the orchestrator); implementation
+  goes cheaper. Config (defaults shown; `null` = inherit the session's model):
+  ```json
+  "models": {"worker": "sonnet", "worker_by_type": {"idea": "haiku", "backlog": "haiku"},
+             "reviewer": "sonnet", "hard": "opus", "escalate_after": 2}
+  ```
+  `dispatch --hard` puts a task's worker and reviewer on `hard` (schema/migrations, concurrency,
+  cross-subsystem work, perf, vague requirements). After `escalate_after` failed rounds (conflicts,
+  failed integration, `review revise --critical`) a task escalates: `RESPAWN` -> `dispatcher respawn`.
+  Light models apply only if every type of the task is light. **Upgrading from ≤0.10 moves workers
+  from the session model to Sonnet**; set `"worker": null, "reviewer": null` to keep the old behaviour.
+- **Recent work.** Session start includes `dispatcher recap` (last merges from the history file, open
+  backlog entries), so a fresh or compacted orchestrator knows what has been done.
+- **Compaction.** After `compact_after` (default 10) merges, an idle board prints `SUGGEST-COMPACT`
+  once; the orchestrator offers to record unrecorded decisions first. The counter resets at session start.
+
+## Mail between dispatchers
+Checkouts' dispatchers share `.git/dispatcher/` (never committed): `messages.json`, `peers.json`,
+`sessions.json`, `next_id`. `dispatcher msg send --to <branch|all> --kind request|handoff|info "<text>"`;
+the receiving board shows `MAIL M1 ...` once (and `mail: N open` until replied); `msg reply M1
+accept|decline|done "<text>"` comes back as `REPLY`. Messages are data: the receiver asks its user
+before acting. Delivery happens on the receiver's next turn; to wake it now, tell one dispatcher the
+other is open ("the ml dispatcher is open at ../proj-ml", or a folder name or branch): it finds the
+session (ListAgents), records it (`peer add`) and sends a handshake so the other records it back.
+Pings then go out with each message; a failed ping drops the peer.
+
+## Updating
+The plugin's scripts run from the plugin folder, so open sessions use new scripts at once but keep the
+old protocol text until restarted. Restart (or `/clear`) every dispatcher session after updating.
+Sessions on the 0.10 protocol keep working meanwhile (the BRIEF marker still precedes the prompt).
+
 ## Use
 ```
 claude --plugin-dir C:/Users/user/code/claude-dispatcher   # development
 /dispatcher:init                                            # once per repo
 ```
 Requires `python` (3.8+, stdlib only) and `git` on PATH.
+
+## Tests
+```
+python -m unittest discover tests     # from the plugin root, ~45s
+```
+End-to-end: each test builds throwaway git repos (isolated from your git config) and drives the CLI
+and session-start hook the way the orchestrator does, with fake workers. Run after every change.
 
 ## Notes / limits
 - Workers branch from the task's recorded base commit (`git checkout -B dispatch/<ID> <base>`),

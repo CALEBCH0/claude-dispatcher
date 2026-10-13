@@ -96,7 +96,11 @@ def worktrees(root):
 
 
 def same_path(a, b):
-    return os.path.normcase(os.path.normpath(a)) == os.path.normcase(os.path.normpath(b))
+    """Equal after normalizing; realpath also expands `~`-style 8.3 short names on Windows."""
+    def norm(p):
+        p = os.path.expanduser(p)
+        return os.path.normcase(os.path.realpath(p) if os.path.exists(p) else os.path.normpath(p))
+    return norm(a) == norm(b)
 
 
 def checked_out_elsewhere(root, branch):
@@ -105,7 +109,8 @@ def checked_out_elsewhere(root, branch):
 
 
 def other_dispatchers(root):
-    """[(path, branch, active task count)] for the other checkouts that run a dispatcher."""
+    """[(path, branch, active task count, ["T040 title", ...])] for the other checkouts that run a
+    dispatcher. Read-only: boards are replaced atomically, so reading one mid-write is safe."""
     out = []
     for p, b in worktrees(root):
         if same_path(p, root) or not os.path.isdir(p) or is_worker_checkout(p):
@@ -115,8 +120,58 @@ def other_dispatchers(root):
                 tasks = json.load(f)["tasks"].values()
         except (OSError, ValueError, KeyError):
             continue
-        out.append((p, b or "(detached)", sum(t["status"] not in TERMINAL for t in tasks)))
+        active = sorted((t for t in tasks if t["status"] not in TERMINAL), key=lambda t: t["id"])
+        titles = [f"{t['id']} {(t.get('title') or t['desc'])[:50]}" for t in active]
+        out.append((p, b or "(detached)", len(active), titles))
     return out
+
+
+def other_checkouts(root):
+    """[(path, branch)] of this repo's checkouts other than this one and worker checkouts."""
+    return [(p, b) for p, b in worktrees(root)
+            if not same_path(p, root) and not is_worker_checkout(p) and os.path.isdir(p)]
+
+
+def shared_dir(root):
+    """`.git/dispatcher/`: shared by every checkout of the repo, outside every branch."""
+    d = os.path.join(git_common_dir(root), "dispatcher")
+    os.makedirs(d, exist_ok=True)
+    return d
+
+
+class Shared:
+    """Lock + load + atomic save of one JSON file in shared_dir (mail, peers, sessions)."""
+
+    def __init__(self, root, name, default):
+        self.p = os.path.join(shared_dir(root), name)
+        self.lock, self.default = self.p + ".lock", default
+
+    def __enter__(self):
+        acquire_lock(self.lock, os.path.basename(self.p))
+        try:
+            with open(self.p, encoding="utf-8") as f:
+                self.data = json.load(f)
+        except (OSError, ValueError):
+            self.data = self.default
+        return self
+
+    def __exit__(self, exc_type, *_):
+        try:
+            if exc_type is None:
+                tmp = self.p + ".tmp"
+                with open(tmp, "w", encoding="utf-8") as f:
+                    json.dump(self.data, f, indent=1)
+                os.replace(tmp, self.p)
+        finally:
+            release_lock(self.lock)
+
+
+def read_shared(root, name, default):
+    try:
+        with open(os.path.join(shared_dir(root), name), encoding="utf-8") as f:
+            return json.load(f)
+    except (OSError, ValueError):
+        return default
 
 
 def acquire_lock(path, what):
@@ -151,8 +206,7 @@ def next_task_id(root, board_next):
     """Allocate a task number unique across every checkout's board: task branches
     (`dispatch/T031`) live in the repo's shared refs, so two boards must never reuse a number.
     The counter lives in the shared git dir, seeded from all existing boards and task branches."""
-    d = os.path.join(git_common_dir(root), "dispatcher")
-    os.makedirs(d, exist_ok=True)
+    d = shared_dir(root)
     p, lock = os.path.join(d, "next_id"), os.path.join(d, "next_id.lock")
     acquire_lock(lock, "the task id counter")
     try:
@@ -187,6 +241,7 @@ def paths(root):
         "tasks": os.path.join(rt, "tasks.json"),
         "lock": os.path.join(rt, "tasks.lock"),
         "logs": os.path.join(rt, "logs"),
+        "briefs": os.path.join(rt, "briefs"),
     }
 
 
@@ -220,6 +275,17 @@ def load_config(root):
     cfg.setdefault("areas", [])              # allowed commit scopes; empty = any
     if cfg["merge_style"] not in ("squash", "commits"):
         raise SystemExit(f"error: merge_style must be squash or commits, got {cfg['merge_style']!r}")
+    cfg.setdefault("compact_after", 10)      # merged tasks before an idle board suggests /compact; 0 = never
+    # Subagent models (null = inherit the session's model). The orchestrator is the user's session.
+    m = cfg.setdefault("models", {})
+    m.setdefault("worker", "sonnet")
+    m.setdefault("worker_by_type", {"idea": "haiku", "backlog": "haiku"})
+    m.setdefault("reviewer", "sonnet")
+    m.setdefault("hard", "opus")
+    m.setdefault("escalate_after", 2)        # failed rounds before a task moves to the hard model; 0 = never
+    for k, v in [(k, m[k]) for k in ("worker", "reviewer", "hard")] + list(m["worker_by_type"].items()):
+        if v not in MODELS:
+            raise SystemExit(f"error: models.{k} must be one of {sorted(x for x in MODELS if x)} or null, got {v!r}")
     doc = cfg.setdefault("documentation", {})
     doc.setdefault("changelog", "CHANGELOG.md")        # null disables changelog folding
     doc.setdefault("fragments_dir", ".changes")
@@ -240,6 +306,8 @@ def load_config(root):
 TASK_TYPES = ["feature", "fix", "refactor", "perf", "decision", "idea", "setup", "roadmap",
               "backlog", "docs", "test", "chore"]
 NO_QC_BY_DEFAULT = {"idea", "backlog"}  # user-confirmed notes; review on request with --qc
+MODELS = {"sonnet", "opus", "haiku", "fable", None}  # the Agent tool's `model` values; None = inherit
+ACTIVE = {"RUNNING", "BLOCKED", "REVIEW", "READY", "INTEGRATING"}  # agents or the integrator at work
 BACKLOG_ID = re.compile(r"^B\d{3,}$")
 
 
@@ -452,10 +520,68 @@ def cmd_new(a, root):
             "target": None, "base_commit": None, "branch": f"dispatch/{tid}",
             "worktree": None, "agent": None, "reviewer": None, "orig_branch": None,
             "resume": False, "created": now(), "updated": now(), "notes": [],
-            "backlog_item": backlog,
+            "backlog_item": backlog, "hard": bool(a.hard), "fail_rounds": 0,
         }
         print(f"{tid} created (QUEUED) type={','.join(types)} claims={claims or '-'} "
-              f"qc={'yes' if st.tasks[tid]['qc'] else 'no'}")
+              f"qc={'yes' if st.tasks[tid]['qc'] else 'no'} model={model_name(worker_model(cfg, st.tasks[tid]))}")
+
+
+def worker_model(cfg, t):
+    """`hard` for hard/escalated tasks; a light model only when EVERY type of the task maps to one
+    (a `feature,backlog` task is a feature); else the default worker model."""
+    m = cfg["models"]
+    if t.get("hard"):
+        return m["hard"]
+    light = [m["worker_by_type"][x] for x in t.get("type") or [] if x in m["worker_by_type"]]
+    if light and len(light) == len(t.get("type") or []):
+        return light[0]
+    return m["worker"]
+
+
+def reviewer_model(cfg, t):
+    return cfg["models"]["hard"] if t.get("hard") else cfg["models"]["reviewer"]
+
+
+def model_name(m):
+    return m or "inherit"
+
+
+def cli_path():
+    return os.path.abspath(__file__).replace("\\", "/")
+
+
+def write_brief(root, cfg, t):
+    """Save the brief where the worker/reviewer read it, so it never passes through the
+    orchestrator's context. Rewritten on every spawn (fix notes, resume state stay current)."""
+    os.makedirs(paths(root)["briefs"], exist_ok=True)
+    p = os.path.join(paths(root)["briefs"], f"{t['id']}.md")
+    with open(p, "w", encoding="utf-8") as f:
+        f.write(render_brief(root, cfg, t) + "\n")
+    return p
+
+
+def remove_brief(root, tid):
+    try:
+        os.remove(os.path.join(paths(root)["briefs"], f"{tid}.md"))
+    except FileNotFoundError:
+        pass
+
+
+def worker_spawn(root, cfg, t):
+    """SPAWN line + the BRIEF marker + the worker's prompt. Sessions still on the pre-0.11 protocol
+    pass "everything after the BRIEF line" as the prompt, which is this pointer."""
+    p = write_brief(root, cfg, t)
+    return [f"SPAWN worker {t['id']} model={model_name(worker_model(cfg, t))}",
+            "=" * 20 + " BRIEF (pass verbatim to dispatcher:worker) " + "=" * 20,
+            f"Dispatcher task {t['id']}. Your brief: {p}\nRead it first and follow it exactly. "
+            f"If you cannot read it, run: python \"{cli_path()}\" --root \"{root}\" brief {t['id']}"]
+
+
+def reviewer_spawn(root, cfg, t):
+    p = write_brief(root, cfg, t)
+    return [f"SPAWN reviewer {t['id']} model={model_name(reviewer_model(cfg, t))} "
+            f"prompt=\"Review dispatcher task {t['id']}. Brief: {p}. Target: {t['target']}. "
+            f"Range: {t['target']}..{t['branch']}. Worktree: {t.get('worktree')}.\""]
 
 
 def cmd_start(a, root):
@@ -488,12 +614,17 @@ def cmd_start(a, root):
         if dirty:
             print(f"WARNING: this checkout has {len(dirty)} uncommitted change(s); "
                   "the worker starts from the last commit and will NOT see them.")
+        print("\n".join(worker_spawn(root, cfg, t)))
 
 
 def cmd_brief(a, root):
     cfg = load_config(root)
     with State(root, write=False) as st:
         t = st.get(a.id)
+    print(render_brief(root, cfg, t))
+
+
+def render_brief(root, cfg, t):
     res = cfg["exclusive_resources"]
     others = {k: v for k, v in res.items() if k not in t["claims"] and v.get("paths")}
     L = [f"# Dispatcher task {t['id']}", "", "## Task", t["desc"], "", "## Setup (do this first)"]
@@ -533,7 +664,7 @@ def cmd_brief(a, root):
         fixes = [n for n in t["notes"] if "FIX:" in n]
         if fixes:
             L += ["", "## Fix requests from earlier rounds"] + [f"- {n}" for n in fixes[-5:]]
-    print("\n".join(L))
+    return "\n".join(L)
 
 
 def doc_policy(cfg, t):
@@ -810,6 +941,87 @@ def rebase_task(root, t):
     return True, f"rebased onto {t['target']}"
 
 
+def after_failure(cfg, t, msg, count=True):
+    """A round that sent the task back (conflict, failed checks, critical review issues).
+    Counts it, escalates to the hard model after `escalate_after` rounds, and says how to get
+    the fix done: resume the live worker, or respawn (worker gone, or the model must change)."""
+    m, escalated = cfg["models"], False
+    if count:
+        t["fail_rounds"] = t.get("fail_rounds", 0) + 1
+        if (not t.get("hard") and m["escalate_after"] and t["fail_rounds"] >= m["escalate_after"]
+                and m["hard"] != worker_model(cfg, t)):
+            t["hard"] = escalated = True
+            note(t, f"escalated to {model_name(m['hard'])} after {t['fail_rounds']} failed rounds")
+    wt = t.get("worktree")
+    if t.get("agent") and wt and os.path.isdir(wt) and not escalated:
+        set_status(t, "RUNNING", "worker resumed to fix")
+        return [f"RESUME-WORKER {t['agent']} {t['id']}: {msg}"]
+    if t["status"] != "NEEDS_FIX":
+        set_status(t, "NEEDS_FIX", msg)
+    t["agent"] = None  # a new worker takes over
+    why = f"escalated to {model_name(m['hard'])}" if escalated else "worker gone"
+    return [f"RESPAWN {t['id']} ({why}): run `dispatcher respawn {t['id']}` and spawn from its output"]
+
+
+def cmd_worker_done(a, root):
+    """A worker reported STATUS: DONE. Records it, rebases, and moves the task on: REVIEW (with the
+    reviewer's SPAWN line), READY, or back to the worker on a conflict. Then the `next:` block."""
+    cfg = load_config(root)
+    with State(root) as st:
+        t = st.get(a.id)
+        if t["status"] != "RUNNING":
+            raise SystemExit(f"error: {t['id']} is {t['status']}, expected RUNNING")
+        t["agent"], t["worktree"] = a.agent, os.path.normpath(a.worktree)
+        if a.orig_branch:
+            t["orig_branch"] = a.orig_branch
+        note(t, f"worker {a.agent} done")
+        ok, msg = rebase_task(root, t)
+        if not ok:
+            set_status(t, "NEEDS_FIX", msg)
+            note(t, "FIX: " + msg)
+            out = [f"CONFLICT {t['id']}: {msg}"] + after_failure(cfg, t, msg)
+        elif t["qc"]:
+            set_status(t, "REVIEW")
+            t["reviewer"] = None
+            out = [f"OK {t['id']}: {msg}", f"{t['id']} REVIEW"] + reviewer_spawn(root, cfg, t)
+        else:
+            set_status(t, "READY")
+            out = [f"OK {t['id']}: {msg}", f"{t['id']} READY"]
+    print("\n".join(out))
+    print_next(root, t["id"], out)
+
+
+def cmd_review(a, root):
+    """Record a reviewer's verdict: pass -> READY; revise -> the worker fixes the issues (critical
+    ones count as a failed round); block -> stays in REVIEW until the user decides."""
+    cfg = load_config(root)
+    with State(root) as st:
+        t = st.get(a.id)
+        if t["status"] != "REVIEW":
+            raise SystemExit(f"error: {t['id']} is {t['status']}, expected REVIEW")
+        if a.verdict == "pass":
+            set_status(t, "READY", "review passed")
+            out = [f"{t['id']} READY"]
+        elif a.verdict == "revise":
+            if not a.issues:
+                raise SystemExit("error: revise needs the issues to fix")
+            note(t, "FIX: " + a.issues)
+            set_status(t, "NEEDS_FIX", "review asked for changes")
+            out = after_failure(cfg, t, a.issues, count=a.critical)
+        else:
+            note(t, "review BLOCK: " + (a.issues or "(see reviewer report)"))
+            out = [f"ASK-USER {t['id']}: reviewer blocked it; it stays in REVIEW until the user decides"]
+    print("\n".join(out))
+    print_next(root, t["id"], out)
+
+
+def cmd_respawn(a, root):
+    """salvage + start: a fresh worker (possibly a different model) continues the task's branch."""
+    with State(root) as st:
+        salvage(root, st.get(a.id))
+    cmd_start(a, root)
+
+
 def cmd_resources(a, root):
     cfg = load_config(root)
     for res, files in resources_for(cfg, a.files).items():
@@ -907,33 +1119,38 @@ def cmd_salvage(a, root):
     """Commit any WIP in a dead worker's worktree and remove the worktree, keeping the branch,
     so a fresh worker can `git checkout` the branch in its own worktree."""
     with State(root) as st:
-        t = st.get(a.id)
-        wt = t.get("worktree")
-        if wt and os.path.isdir(wt):
-            cur = git(["rev-parse", "--abbrev-ref", "HEAD"], wt).stdout.strip()
-            if cur != t["branch"]:
-                raise SystemExit(f"error: worktree is on {cur}, not {t['branch']}; fix manually")
-            if main_dirty(wt):
-                git(["add", "-A"], wt)
-                git(["commit", "-m", f"WIP {t['id']} (salvaged by dispatcher)"], wt)
-                note(t, "salvaged uncommitted WIP into a commit")
-            ok, err = remove_worktree(root, wt)
-            if not ok:
-                raise SystemExit(f"error: could not remove worktree {wt}: {err}")
-            t["worktree"] = None
-        if not branch_exists(root, t["branch"]):
-            t["resume"] = False
-            print(f"{t['id']}: no branch; a new worker will start from scratch")
-        else:
-            t["resume"] = True
-            print(f"{t['id']}: branch {t['branch']} kept; next worker resumes it")
-        t["agent"] = None
+        salvage(root, st.get(a.id))
 
 
-def cmd_next(a, root):
-    cfg = load_config(root)
+def salvage(root, t):
+    wt = t.get("worktree")
+    if wt and os.path.isdir(wt):
+        cur = git(["rev-parse", "--abbrev-ref", "HEAD"], wt).stdout.strip()
+        if cur != t["branch"]:
+            raise SystemExit(f"error: worktree is on {cur}, not {t['branch']}; fix manually")
+        if main_dirty(wt):
+            git(["add", "-A"], wt)
+            git(["commit", "-m", f"WIP {t['id']} (salvaged by dispatcher)"], wt)
+            note(t, "salvaged uncommitted WIP into a commit")
+        ok, err = remove_worktree(root, wt)
+        if not ok:
+            raise SystemExit(f"error: could not remove worktree {wt}: {err}")
+        t["worktree"] = None
+    if not branch_exists(root, t["branch"]):
+        t["resume"] = False
+        print(f"{t['id']}: no branch; a new worker will start from scratch")
+    else:
+        t["resume"] = True
+        print(f"{t['id']}: branch {t['branch']} kept; next worker resumes it")
+    t["agent"] = None
+
+
+def next_lines(root, cfg, skip=None):
+    """What the orchestrator should do now. Writes only for one-shot notices (a compact
+    suggestion, mail marked as seen), never on the common path. `skip`: the task an event command
+    just handled (its own output already says what to do; repeating it would spawn twice)."""
     with State(root, write=False) as st:
-        ts = sorted(st.tasks.values(), key=lambda t: t["id"])
+        ts = sorted((t for t in st.tasks.values() if t["id"] != skip), key=lambda t: t["id"])
         integrating = [t for t in ts if t["status"] == "INTEGRATING"]
         lines = []
         for t in ts:
@@ -947,12 +1164,34 @@ def cmd_next(a, root):
                     lines.append(f"CLAIM {t['id']} {t['waiting_for']} (now free; then resume worker)")
             elif s == "REVIEW" and not t.get("reviewer"):
                 lines.append(f"REVIEW {t['id']} (spawn reviewer)")
+                lines += reviewer_spawn(root, cfg, t)
             elif s == "READY" and not integrating:
                 lines.append(f"INTEGRATE {t['id']}")
                 integrating = [t]  # only one at a time
             elif s in ("NEEDS_FIX", "INTERRUPTED") and not t.get("agent"):
-                lines.append(f"RESUME {t['id']} ({s}; salvage if a worktree remains, then new worker)")
-    print("\n".join(lines) if lines else "nothing to do")
+                lines.append(f"RESUME {t['id']} ({s}): run `dispatcher respawn {t['id']}` and spawn from its output")
+        n, nag_at = st.data.get("merged_since_mark", 0), st.data.get("compact_nag_at", 0)
+        idle = (not any(t["status"] in ACTIVE for t in st.tasks.values())
+                and all(l.startswith("wait") for l in lines))
+    ca = cfg["compact_after"]
+    if ca and idle and n >= ca and n >= nag_at + ca:
+        with State(root) as st:
+            st.data["compact_nag_at"] = n
+        lines.append(f"SUGGEST-COMPACT ({n} tasks merged since the last compact/start; board idle)")
+    lines += mail_notices(root)
+    return lines
+
+
+def print_next(root, tid=None, out=()):
+    """The `next:` block after an event command. If the command's own output already told the
+    orchestrator to spawn/resume for `tid`, leave that task out so it isn't acted on twice."""
+    skip = tid if any(l.startswith(("SPAWN", "RESUME-WORKER", "RESPAWN")) for l in out) else None
+    print("next:")
+    print("\n".join(next_lines(root, load_config(root), skip)) or "nothing to do")
+
+
+def cmd_next(a, root):
+    print("\n".join(next_lines(root, load_config(root))) or "nothing to do")
 
 
 def cmd_status(a, root):
@@ -969,8 +1208,17 @@ def cmd_status(a, root):
     print(f"checkout: {root} (branch {current_branch(root)}; tasks merge into {target})")
     others = other_dispatchers(root)
     if others:
-        print("other dispatchers (separate boards; not yours to start, cancel or duplicate): "
-              + "; ".join(f"{p} ({b}, {n} active)" for p, b, n in others))
+        print("other dispatchers (separate boards; not yours to start, cancel or duplicate; ask the user "
+              "if a request looks like one of their tasks):")
+        for p, b, n, titles in others:
+            more = f" (+{n - 3} more)" if n > 3 else ""
+            print(f"  {p} ({b}): " + ("; ".join(titles[:3]) + more if titles else "no active tasks"))
+    peers = read_shared(root, "peers.json", {})
+    if peers:
+        print("peers: " + ", ".join(f"{b} -> {v['agent']}" for b, v in sorted(peers.items())))
+    mine = open_mail(root)
+    if mine:
+        print(f"mail: {len(mine)} open to you ({', '.join(m['id'] for m in mine)}); `dispatcher msg list`")
     active = [t for t in ts if t["status"] not in TERMINAL or a.all]
     if not active:
         print("no active tasks")
@@ -1003,13 +1251,14 @@ def cmd_cleanup(a, root):
             for b in (t["branch"], t.get("orig_branch")):
                 if b and branch_exists(root, b) and (t["status"] == "CANCELLED" or merged(root, b, t["target"])):
                     git(["branch", "-D", b], root, check=False)
+            remove_brief(root, t["id"])
     git(["worktree", "prune"], root, check=False)
     print("cleanup done")
 
 
 def cmd_dispatch(a, root):
-    """new + start + brief in one call (one orchestrator round-trip instead of three).
-    Prints `WAIT ...` if the task was queued, else `OK ...` followed by the worker brief."""
+    """new + start in one call (one orchestrator round-trip instead of two).
+    Prints `WAIT ...` if the task was queued, else `OK ...` followed by the SPAWN block."""
     import contextlib
     import io
     buf = io.StringIO()
@@ -1025,8 +1274,220 @@ def cmd_dispatch(a, root):
         print(f"{out}\n{tid} stays QUEUED; `dispatcher next` will say START when it can run.")
         return
     print(out)
-    print("=" * 20 + " BRIEF (pass verbatim to dispatcher:worker) " + "=" * 20)
-    cmd_brief(a, root)
+
+
+# --------------------------------------------------------------------------- recap / session
+
+def recap_lines(root, cfg, n=15):
+    """Recently merged tasks and open backlog entries, so a fresh or compacted orchestrator knows
+    what has been done without the old conversation. Both files are tracked on this branch."""
+    doc, out = cfg["documentation"], []
+    hp = doc.get("history") and os.path.join(root, doc["history"])
+    if hp and os.path.exists(hp):
+        recs = []
+        with open(hp, encoding="utf-8") as f:
+            for line in f:
+                try:
+                    recs.append(json.loads(line))
+                except ValueError:
+                    pass
+        if recs:
+            out.append(f"recent merges (newest last; {len(recs)} in {doc['history']}):")
+            for r in recs[-n:]:
+                area = (r.get("areas") or ["-"])[0]
+                out.append(f"- {r.get('task', '?')} {str(r.get('mergedAt', ''))[:10]} "
+                           f"{'/'.join(r.get('type') or [])}({area}) {str(r.get('title', ''))[:70]}")
+    bp = doc.get("backlog") and os.path.join(root, doc["backlog"])
+    if bp and os.path.exists(bp):
+        with open(bp, encoding="utf-8") as f:
+            items = [l.strip() for l in f if re.match(r"^\s*[-*]\s*\*\*B\d+\*\*", l)]
+        if items:
+            out.append(f"open backlog ({len(items)} in {doc['backlog']}):")
+            out += [f"{i[:100]}{'...' if len(i) > 100 else ''}" for i in items[:10]]
+    return out
+
+
+def cmd_recap(a, root):
+    print("\n".join(recap_lines(root, load_config(root))) or "no history or backlog yet")
+
+
+def mark_session(root):
+    """A dispatcher session (re)started here: reset the compact counter, record the start time."""
+    with State(root) as st:
+        st.data["merged_since_mark"] = 0
+        st.data["compact_nag_at"] = 0
+    with Shared(root, "sessions.json", {}) as sh:
+        sh.data[os.path.normpath(root)] = now()
+
+
+def cmd_protocol(a, root):
+    """Print the orchestrator protocol, or one of its on-demand reference topics."""
+    base = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+    p = os.path.join(base, "protocol.md") if not a.topic else os.path.join(base, "protocol", f"{a.topic}.md")
+    if not os.path.exists(p):
+        topics = sorted(f[:-3] for f in os.listdir(os.path.join(base, "protocol")) if f.endswith(".md"))
+        raise SystemExit(f"error: no protocol topic {a.topic!r}; topics: {', '.join(topics)}")
+    with open(p, encoding="utf-8") as f:
+        print(f.read().replace("{{CLI}}", "dispatcher"))
+
+
+# --------------------------------------------------------------------------- mail between dispatchers
+# Shared by every checkout via .git/dispatcher/; addressed by branch, so a message reaches whichever
+# checkout has that branch checked out. Messages are data for the receiving orchestrator, who asks
+# its user before acting on one.
+
+MAIL = "messages.json"
+
+
+def addressed_to(m, branch):
+    return m["to"] in (branch, "all") and m["from_branch"] != branch
+
+
+def open_mail(root):
+    b = current_branch(root)
+    return [m for m in read_shared(root, MAIL, []) if m["status"] == "open" and addressed_to(m, b)]
+
+
+def mail_line(m):
+    ref = f", re {m['ref']}" if m.get("ref") else ""
+    return f"MAIL {m['id']} from {m['from_branch']} ({m['kind']}{ref}): {m['text'][:100]}"
+
+
+def mail_notices(root):
+    """Unseen mail to this branch and unseen replies to mail it sent; marks them seen."""
+    b = current_branch(root)
+
+    def unseen_in(m):
+        return m["status"] == "open" and addressed_to(m, b) and b not in m["read_by"]
+
+    def unseen_reply(m):
+        return m["from_branch"] == b and m["status"] != "open" and not m.get("reply_seen")
+    if not any(unseen_in(m) or unseen_reply(m) for m in read_shared(root, MAIL, [])):
+        return []
+    out = []
+    with Shared(root, MAIL, []) as sh:
+        for m in sh.data:
+            if unseen_in(m):
+                m["read_by"].append(b)
+                out.append(mail_line(m))
+            elif unseen_reply(m):
+                m["reply_seen"] = True
+                out.append(f"REPLY {m['id']} {m['status']} by {m['replied_by']}: {m['reply'][:100]}")
+    return out
+
+
+def ping_lines(root, branches, text):
+    peers = read_shared(root, "peers.json", {})
+    out = [f"PING {peers[b]['agent']} ({b}): {text}" for b in branches if b in peers]
+    if not out:
+        out = ["no peer session recorded for the recipient; it sees the mail on its next turn"]
+    return out
+
+
+def cmd_msg(a, root):
+    b = current_branch(root)
+    if a.action == "send":
+        a.text = " ".join(x for x in (a.id, a.verdict, a.text) if x)  # send has one positional: the text
+        if not a.to or not a.text:
+            raise SystemExit('error: usage: msg send --to <branch|all> [--kind k] [--ref T032] "<text>"')
+        if a.to == b:
+            raise SystemExit(f"error: {b} is this checkout's own branch")
+        live = [x for _, x in other_checkouts(root)]
+        with Shared(root, MAIL, []) as sh:
+            mid = "M%d" % (1 + max([int(m["id"][1:]) for m in sh.data] or [0]))
+            sh.data.append({"id": mid, "ts": now(), "from_branch": b, "from_checkout": root, "to": a.to,
+                            "kind": a.kind, "ref": (a.ref or "").upper() or None, "text": a.text,
+                            "status": "open", "reply": None, "replied_by": None, "read_by": []})
+        print(f"SENT {mid} to {a.to}")
+        if a.to != "all" and a.to not in live:
+            print(f"note: no checkout has {a.to} checked out now; it is delivered when one does")
+        print("\n".join(ping_lines(root, live if a.to == "all" else [a.to],
+                                   f"dispatcher mail {mid} from {b} waiting; run `dispatcher msg list`")))
+    elif a.action == "list":
+        msgs = read_shared(root, MAIL, [])
+        shown = [m for m in msgs if a.all or (m["status"] == "open" and addressed_to(m, b))
+                 or (m["from_branch"] == b and (m["status"] == "open" or not m.get("reply_seen")))]
+        for m in shown:
+            print(mail_line(m) + (f"\n      {m['status']} by {m['replied_by']}: {m['reply']}" if m["reply"] else
+                                  f" [{m['status']}; to {m['to']}]"))
+        if not shown:
+            print("no mail")
+        mail_notices(root)  # listed = seen
+    elif a.action == "reply":
+        if not a.id or a.verdict not in ("accept", "decline", "done"):
+            raise SystemExit('error: usage: msg reply M7 accept|decline|done "<text>"')
+        with Shared(root, MAIL, []) as sh:
+            m = next((x for x in sh.data if x["id"] == a.id.upper()), None)
+            if not m or not addressed_to(m, b):
+                raise SystemExit(f"error: no message {a.id} addressed to {b}")
+            m.update(status={"accept": "accepted", "decline": "declined", "done": "done"}[a.verdict],
+                     reply=a.text or "", replied_by=b, reply_ts=now(), reply_seen=False)
+        print(f"REPLIED {m['id']} {m['status']}")
+        print("\n".join(ping_lines(root, [m["from_branch"]],
+                                   f"dispatcher reply to {m['id']} from {b}; run `dispatcher msg list`")))
+
+
+# --------------------------------------------------------------------------- peers (who to ping)
+
+def match_checkout(root, spec):
+    """Other dispatcher checkouts matching a full path, a folder name or a branch."""
+    return [(p, b) for p, b in other_checkouts(root)
+            if same_path(p, spec) or os.path.basename(os.path.normpath(p)).lower() == spec.lower() or b == spec]
+
+
+def cmd_peer(a, root):
+    b = current_branch(root)
+    if a.action == "add":
+        if not a.checkout or not a.agent:
+            raise SystemExit("error: usage: peer add --checkout <path|folder|branch> --agent <session name>")
+        hits = match_checkout(root, a.checkout)
+        if len(hits) != 1:
+            print(f"{'no' if not hits else 'several'} checkouts match {a.checkout!r}; candidates:")
+            cmd_peer(argparse.Namespace(action="candidates"), root)
+            sys.exit(1)
+        p, pb = hits[0]
+        with Shared(root, "peers.json", {}) as sh:
+            sh.data[pb] = {"agent": a.agent, "checkout": p, "since": now()}
+        print(f"OK peer {pb} ({p}) -> {a.agent}")
+        print("Handshake: send it the line from `dispatcher peer hello --agent <your own session name>`.")
+    elif a.action == "accept":
+        if not (a.branch and a.checkout and a.agent):
+            raise SystemExit("error: usage: peer accept --branch <b> --checkout <path> --agent <name>")
+        p = next((p for p, x in other_checkouts(root) if same_path(p, a.checkout) and x == a.branch), None)
+        if not p:
+            raise SystemExit(f"error: git shows no checkout of {a.branch} at {a.checkout}; not linked")
+        with Shared(root, "peers.json", {}) as sh:
+            sh.data[a.branch] = {"agent": a.agent, "checkout": p, "since": now()}
+        print(f"OK linked with {a.branch} ({a.agent})")
+        print(f"ACK: dispatcher-peer-ack branch={b} checkout={root}")
+    elif a.action == "hello":
+        if not a.agent:
+            raise SystemExit("error: usage: peer hello --agent <your own session name>")
+        print(f"dispatcher-peer-hello branch={b} checkout={root} agent={a.agent}")
+    elif a.action == "rm":
+        spec = a.checkout or a.branch
+        if not spec:
+            raise SystemExit("error: usage: peer rm --branch <b> (or --checkout <path|folder>)")
+        with Shared(root, "peers.json", {}) as sh:
+            gone = [k for k, v in sh.data.items() if k == spec or same_path(v["checkout"], spec)
+                    or os.path.basename(os.path.normpath(v["checkout"])).lower() == spec.lower()]
+            for k in gone:
+                del sh.data[k]
+        print(f"removed {', '.join(gone)}" if gone else f"no peer matches {spec}")
+    elif a.action == "list":
+        peers = read_shared(root, "peers.json", {})
+        print("\n".join(f"{k} -> {v['agent']} ({v['checkout']}, since {v['since']})" for k, v in sorted(peers.items()))
+              or "no peers")
+    else:  # candidates
+        peers, starts = read_shared(root, "peers.json", {}), read_shared(root, "sessions.json", {})
+        rows = []
+        for p, pb in other_checkouts(root):
+            cfg_ok = os.path.exists(paths(p)["config"])
+            started = next((v for k, v in starts.items() if same_path(k, p)), None)
+            rows.append(f"  {p} ({pb}): dispatcher config {'yes' if cfg_ok else 'no'}; "
+                        f"last dispatcher start {started or 'never recorded'}"
+                        + (f"; peer {peers[pb]['agent']}" if pb in peers else ""))
+        print("\n".join(rows) or "  no other checkouts")
 
 
 def cmd_selftest(a, root):
@@ -1081,8 +1542,29 @@ def main():
         p.add_argument("--areas", help="comma-separated areas, e.g. notifications,database")
         p.add_argument("--title", help="short title for history/commits (default: first line of desc)")
         p.add_argument("--backlog", help="backlog entry this task implements, e.g. B007 (removed at merge)")
-    for name in ("start", "brief", "rebase", "check-diff", "salvage", "integrate"):
+        p.add_argument("--hard", action="store_true", help="use the `hard` model for its worker and reviewer")
+    for name in ("start", "brief", "rebase", "check-diff", "salvage", "integrate", "respawn"):
         sp.add_parser(name).add_argument("id")
+    p = sp.add_parser("worker-done", help="a worker reported DONE: record, rebase, move on")
+    p.add_argument("id"); p.add_argument("--agent", required=True); p.add_argument("--worktree", required=True)
+    p.add_argument("--orig-branch")
+    p = sp.add_parser("review", help="record a reviewer verdict")
+    p.add_argument("id"); p.add_argument("verdict", choices=["pass", "revise", "block"])
+    p.add_argument("issues", nargs="?"); p.add_argument("--critical", action="store_true",
+                                                        help="critical issues: counts as a failed round")
+    sp.add_parser("recap")
+    p = sp.add_parser("protocol", help="print the orchestrator protocol or a reference topic")
+    p.add_argument("topic", nargs="?")
+    p = sp.add_parser("msg", help="mail between this repo's dispatchers")
+    p.add_argument("action", choices=["send", "list", "reply"])
+    p.add_argument("id", nargs="?", help="reply: message id")
+    p.add_argument("verdict", nargs="?", help="reply: accept|decline|done")
+    p.add_argument("text", nargs="?")
+    p.add_argument("--to"); p.add_argument("--kind", default="info", choices=["request", "handoff", "info"])
+    p.add_argument("--ref"); p.add_argument("--all", action="store_true")
+    p = sp.add_parser("peer", help="other dispatcher sessions to ping")
+    p.add_argument("action", choices=["add", "accept", "hello", "rm", "list", "candidates"])
+    p.add_argument("--checkout"); p.add_argument("--agent"); p.add_argument("--branch")
     p = sp.add_parser("set"); p.add_argument("id"); p.add_argument("pairs", nargs="+")
     p = sp.add_parser("claim"); p.add_argument("id"); p.add_argument("resource")
     p = sp.add_parser("resources"); p.add_argument("files", nargs="+")

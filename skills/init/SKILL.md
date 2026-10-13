@@ -81,6 +81,10 @@ output alone does not mean "ignored".
    - `merge_style`: `"squash"` (default: each task lands as ONE commit on the target branch,
      `type(area): summary` with `Task:`/`Backlog:` trailers) or `"commits"` (keep every worker
      commit plus the integrator's changelog commit). Mention the choice; default squash.
+   - `models`: subagent models (template defaults: workers/reviewer on sonnet, idea/backlog workers
+     on haiku, `hard` = opus for `--hard` and escalated tasks; `null` = inherit the session's
+     model). Mention it in one line; in update mode, note that a config without `models` now gets
+     these defaults (workers no longer inherit the session model) and offer `null` to keep that.
    - `areas`: the allowed commit scopes, derived from the repo's subsystems/folders (e.g.
      `tracker, blocker, ml, build, ci, docs`); 5-12 short lowercase names. Tasks' `--areas`
      are validated against it, keeping `git log` scannable. Update mode: propose it if missing.

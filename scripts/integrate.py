@@ -18,12 +18,18 @@ import dispatcher as d
 
 
 def _fail(root, tid, msg, code=1, status="NEEDS_FIX"):
+    cfg = d.load_config(root)
     with d.State(root) as st:
         t = st.get(tid)
         d.set_status(t, status, msg)
+        follow = []
         if status == "NEEDS_FIX":
             d.note(t, "FIX: " + msg)
+            follow = d.after_failure(cfg, t, msg)
     print(f"{status} {tid}: {msg}")
+    if follow:
+        print("\n".join(follow))
+    d.print_next(root, tid, follow)
     return code
 
 
@@ -312,7 +318,10 @@ def run(root, tid):
         if wt_gone:
             t2["worktree"] = None
         d.set_status(t2, "DONE", f"merged into {target}" + (f"; {'; '.join(cleanup)}" if cleanup else ""))
+        st.data["merged_since_mark"] = st.data.get("merged_since_mark", 0) + 1
+    d.remove_brief(root, tid)
     print(f"DONE {tid}: merged {branch} into {target}")
     for c in cleanup:
         print(f"note: {c}")
+    d.print_next(root)
     return 0
