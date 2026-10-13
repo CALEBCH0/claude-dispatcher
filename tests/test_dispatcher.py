@@ -105,12 +105,15 @@ class Base(unittest.TestCase):
         write(os.path.join(root or self.root, name), text)
         git(root or self.root, "commit", "-qam", f"main {name}")
 
-    def set_config(self, **kv):
-        p = os.path.join(self.root, ".claude", "dispatcher.json")
+    def set_config(self, root=None, **kv):
+        p = os.path.join(root or self.root, ".claude", "dispatcher.json")
         with open(p, encoding="utf-8") as f:
             cfg = json.load(f)
         cfg.update(kv)
         write(p, json.dumps(cfg))
+
+    def set_local(self, root=None, **kv):
+        write(os.path.join(root or self.root, ".claude", "dispatcher.local.json"), json.dumps(kv))
 
 
 class Spawn(Base):
@@ -264,12 +267,16 @@ class SessionStart(Base):
         self.assertIn("worker checkout", self.cli("status", cwd=wt, code=1))
 
 
-class Worktrees(Base):
+class TwoCheckouts(Base):
+    """The main checkout on `main` plus a long-lived worktree `wt-b` on branch `b`."""
+
     def setUp(self):
         super().setUp()
         self.b = os.path.join(self.tmp, "wt-b")
         git(self.root, "worktree", "add", "-q", self.b, "-b", "b")
 
+
+class Worktrees(TwoCheckouts):
     def test_separate_boards_unique_ids_and_titles(self):
         self.assertIn("T001", self.cli("dispatch", "main work", "--title", "main work"))
         out = self.cli("dispatch", "b work", cwd=self.b)
@@ -296,8 +303,65 @@ class Worktrees(Base):
         self.assertEqual(git(self.root, "show", "b:x.txt"), "x")
         self.assertNotIn("x.txt", git(self.root, "ls-tree", "--name-only", "main"))
 
+    def test_integrate_refuses_target_checked_out_elsewhere(self):
+        git(self.root, "branch", "c")
+        self.set_local(target_branch="c")
+        self.cli("dispatch", "x", "--no-qc")
+        wt = self.fake_worker("T001", {"x.txt": "x\n"})
+        self.cli("worker-done", "T001", "--agent", "a", "--worktree", wt)
+        git(self.root, "worktree", "add", "-q", os.path.join(self.tmp, "wt-c"), "c")  # c now lives elsewhere
+        self.assertIn("checked out in", self.cli("integrate", "T001", code=2))
+        self.assertEqual(self.board()["tasks"]["T001"]["status"], "READY")
 
-class Mail(Worktrees):
+    def test_start_warns_when_target_is_not_this_branch(self):
+        git(self.root, "branch", "c")
+        self.set_local(target_branch="c")
+        out = self.cli("dispatch", "x")
+        self.assertIn("target=c", out)
+        self.assertIn("WARNING: target c is not this checkout's branch main", out)
+
+    def test_reconcile_touches_only_its_own_board(self):
+        self.cli("dispatch", "main task")
+        self.cli("dispatch", "b task", cwd=self.b)
+        self.cli("reconcile", "--source", "startup", cwd=self.b)
+        self.assertEqual(self.board(self.b)["tasks"]["T002"]["status"], "INTERRUPTED")
+        self.assertEqual(self.board()["tasks"]["T001"]["status"], "RUNNING")
+
+    def test_session_start_in_worktree_shows_its_own_board(self):
+        self.cli("dispatch", "main task")
+        self.cli("dispatch", "b task", "--title", "b task", cwd=self.b)
+        ctx = self.hook(self.b, "clear")
+        self.assertIn(f"checkout: {self.b} (branch b; tasks merge into b)", ctx)
+        self.assertIn("T002 RUNNING", ctx)
+        self.assertNotIn("T001 RUNNING", ctx)  # main's task appears only under other dispatchers
+        self.assertIn("T001 main task", ctx)
+
+    def test_placeholders_resolve_per_checkout(self):
+        cmd = {"cwd": ".", "run": "echo ${MAIN_ROOT_POSIX} ${PRIMARY_ROOT_POSIX}"}
+        self.set_config(root=self.b, commands={"worker_check": [cmd]})
+        self.cli("dispatch", "x", cwd=self.b)
+        with open(os.path.join(self.b, ".claude", "runtime", "briefs", "T001.md"), encoding="utf-8") as f:
+            brief = f.read()
+        self.assertIn(f"echo {self.b.replace(os.sep, '/')} {self.root.replace(os.sep, '/')}", brief)
+
+
+class Environment(Base):
+    def test_missing_venv_program_refuses_start(self):
+        cmd = {"cwd": ".", "run": '"${MAIN_ROOT_POSIX}/.venv/bin/python" -V'}
+        self.set_config(commands={"worker_check": [cmd], "integration_check": [cmd]})
+        self.cli("new", "x")
+        self.assertIn("worker_check program not found", self.cli("start", "T001", code=1))
+        self.assertIn("program not found", self.cli("selftest", code=1))
+
+    def test_missing_venv_hint_at_session_start(self):
+        write(os.path.join(self.root, "requirements.txt"), "requests\n")
+        self.assertIn("No virtualenv", self.hook(self.root))
+        os.makedirs(os.path.join(self.root, ".venv"))
+        write(os.path.join(self.root, ".venv", "pyvenv.cfg"), "home = x\n")
+        self.assertNotIn("No virtualenv", self.hook(self.root))
+
+
+class Mail(TwoCheckouts):
     def test_send_read_once_reply_once(self):
         out = self.cli("msg", "send", "--to", "main", "--kind", "request", "--ref", "T001", "bump it", cwd=self.b)
         self.assertIn("SENT M1 to main", out)
@@ -315,7 +379,7 @@ class Mail(Worktrees):
         self.assertIn("no message M1", self.cli("msg", "reply", "M1", "done", "y", cwd=self.b, code=1))
 
 
-class Peers(Worktrees):
+class Peers(TwoCheckouts):
     def test_add_handshake_ping_and_remove(self):
         self.assertIn("never recorded", self.cli("peer", "candidates"))
         self.assertIn("no checkouts match", self.cli("peer", "add", "--checkout", "nope", "--agent", "z", code=1))
