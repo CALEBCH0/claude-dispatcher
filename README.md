@@ -22,7 +22,7 @@ YOU -> ORCHESTRATOR (main session, dispatch only)
 | `agents/worker.md` | `isolation: worktree`, `background: true`, no Agent tool. |
 | `agents/reviewer.md` | Read-only, fresh-context QC. PASS / REVISE / BLOCK. |
 | `agents/researcher.md` | Read-only background code search (Sonnet). The orchestrator delegates any lookup beyond one known Read/Grep, so it stays free while research runs. Resumable for follow-ups. |
-| `skills/init`, `status`, `recover` | `/dispatcher:init`, `/dispatcher:status`, `/dispatcher:recover`. |
+| `skills/init`, `status`, `recover`, `enable`, `disable` | `/dispatcher:init`, `/dispatcher:status`, `/dispatcher:recover`, `/dispatcher:enable`, `/dispatcher:disable`. |
 
 ## Task lifecycle
 `QUEUED -> RUNNING -> REVIEW -> READY -> INTEGRATING -> DONE`, plus `BLOCKED`, `NEEDS_FIX`,
@@ -158,6 +158,13 @@ The orchestrator re-reads its whole conversation on every request, so it dominat
   backlog entries), so a fresh or compacted orchestrator knows what has been done.
 - **Compaction.** After `compact_after` (default 10) merges, an idle board prints `SUGGEST-COMPACT`
   once; the orchestrator offers to record unrecorded decisions first. The counter resets at session start.
+- **Measuring it.** `dispatcher usage [IDs] [--since DATE] [--tools] [--json]` reads this checkout's
+  Claude Code transcripts (`~/.claude/projects/<checkout>/`, subagents included) and prints, per task
+  and role: model, agents (respawns), calls, peak context, output / cache / uncached tokens and an
+  API list-price estimate (on a subscription: each part's share of the limits). `--tools` shows which
+  tools put the most tokens into context, including re-sends on later calls. The integrator copies
+  each task's summary into its history record (`usage`), since Claude Code deletes old transcripts.
+  Prices live in `scripts/usage.py`; update them when they change.
 
 ## Mail between dispatchers
 Checkouts' dispatchers share `.git/dispatcher/` (never committed): `messages.json`, `peers.json`,
@@ -180,6 +187,16 @@ claude --plugin-dir C:/Users/user/code/claude-dispatcher   # development
 /dispatcher:init                                            # once per repo
 ```
 Requires `python` (3.8+, stdlib only) and `git` on PATH.
+
+## Turning it off and on
+`/dispatcher:disable` (`dispatcher disable`) turns dispatcher mode off in this checkout without
+removing its config: new sessions get a one-line "mode is OFF" note in place of the protocol and work
+as normal sessions, and the current session stops orchestrating. The board, task branches and
+worktrees are kept. It refuses while a task has a live worker, reviewer or integration (`--force`
+overrides; their reports then go unhandled). `/dispatcher:enable` (`dispatcher enable`) turns it back
+on and makes the current session the orchestrator without a restart. The switch is per checkout and
+machine-local (`.claude/runtime/disabled`); `status` shows `mode: OFF`, and other checkouts' boards
+mark it `dispatcher off`.
 
 ## Tests
 ```

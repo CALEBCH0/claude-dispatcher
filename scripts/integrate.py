@@ -15,6 +15,7 @@ import re
 import subprocess
 
 import dispatcher as d
+import usage
 
 
 def _fail(root, tid, msg, code=1, status="NEEDS_FIX"):
@@ -192,6 +193,10 @@ def _write_metadata(root, cfg, t):
                    "commits": commits if cfg["merge_style"] == "commits" else None,
                    "docs": sorted(set(docs)), "backlog": bid,
                    "mergedAt": d.now(), "target": t["target"]}
+            try:  # transcripts expire; the history keeps what the task cost
+                rec["usage"] = usage.task_summary(root, tid)
+            except Exception as e:  # a transcript format change must never block a merge
+                notes.append(f"usage not recorded: {e}")
             with open(hp, "a", encoding="utf-8", newline="\n") as f:
                 f.write(json.dumps(rec) + "\n")
             touched.append(doc["history"])

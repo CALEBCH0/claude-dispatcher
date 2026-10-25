@@ -1,7 +1,7 @@
 """SessionStart hook: inject the orchestrator protocol into the session of every checkout that
 opted in with .claude/dispatcher.json: the main checkout or a long-lived worktree on another
 branch (each is its own dispatcher with its own board). Silent everywhere else, including
-dispatcher worker checkouts."""
+dispatcher worker checkouts. A checkout turned off with `dispatcher disable` gets one line."""
 import json
 import os
 import subprocess
@@ -41,7 +41,12 @@ def main():
                               errors="replace").stdout.strip()
     board = ""
     if source in ("startup", "resume"):
-        board += run("reconcile", "--source", source) + "\n"
+        board += run("reconcile", "--source", source) + "\n"  # also when off: agents died either way
+    if not d.is_enabled(top):
+        print(json.dumps({"hookSpecificOutput": {"hookEventName": "SessionStart", "additionalContext":
+            "Dispatcher mode is OFF in this checkout: work as a normal session. Turn it on with "
+            "`/dispatcher:enable` (or `dispatcher enable`) only if the user asks."}}))
+        return
     try:
         d.mark_session(top)  # before `next`, so a stale compact suggestion never shows
     except (Exception, SystemExit):

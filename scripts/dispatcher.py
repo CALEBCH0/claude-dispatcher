@@ -242,7 +242,13 @@ def paths(root):
         "lock": os.path.join(rt, "tasks.lock"),
         "logs": os.path.join(rt, "logs"),
         "briefs": os.path.join(rt, "briefs"),
+        "disabled": os.path.join(rt, "disabled"),
     }
+
+
+def is_enabled(root):
+    """Dispatcher mode is on unless `dispatcher disable` left its marker in this checkout's runtime."""
+    return not os.path.exists(paths(root)["disabled"])
 
 
 def now():
@@ -1205,6 +1211,8 @@ def cmd_status(a, root):
         target = resolve_target(root, cfg)
     except SystemExit as e:
         target = f"? ({e})"
+    if not is_enabled(root):
+        print("mode: OFF (dispatcher disabled in this checkout; `dispatcher enable` turns it back on)")
     print(f"checkout: {root} (branch {current_branch(root)}; tasks merge into {target})")
     others = other_dispatchers(root)
     if others:
@@ -1212,7 +1220,8 @@ def cmd_status(a, root):
               "if a request looks like one of their tasks):")
         for p, b, n, titles in others:
             more = f" (+{n - 3} more)" if n > 3 else ""
-            print(f"  {p} ({b}): " + ("; ".join(titles[:3]) + more if titles else "no active tasks"))
+            off = ", dispatcher off" if not is_enabled(p) else ""
+            print(f"  {p} ({b}{off}): " + ("; ".join(titles[:3]) + more if titles else "no active tasks"))
     peers = read_shared(root, "peers.json", {})
     if peers:
         print("peers: " + ", ".join(f"{b} -> {v['agent']}" for b, v in sorted(peers.items())))
@@ -1329,6 +1338,46 @@ def cmd_protocol(a, root):
         raise SystemExit(f"error: no protocol topic {a.topic!r}; topics: {', '.join(topics)}")
     with open(p, encoding="utf-8") as f:
         print(f.read().replace("{{CLI}}", "dispatcher"))
+
+
+# Statuses whose agent or script may be alive in this session; disabling under them strands it.
+LIVE = {"RUNNING", "INTEGRATING"}
+
+
+def cmd_disable(a, root):
+    """Turn dispatcher mode off in this checkout: sessions start as normal sessions. The board,
+    branches and worktrees stay as they are until `enable`."""
+    load_config(root)
+    if not is_enabled(root):
+        print(f"dispatcher already OFF for {root}")
+        return
+    with State(root, write=False) as st:
+        live = sorted(t["id"] for t in st.tasks.values()
+                      if t["status"] in LIVE or (t["status"] == "REVIEW" and t.get("reviewer")))
+    if live and not a.force:
+        raise SystemExit(f"error: {', '.join(live)} still have a live worker, reviewer or integration; "
+                         "let them finish, or pass --force (their reports will then go unhandled "
+                         "until `dispatcher enable`)")
+    os.makedirs(paths(root)["runtime"], exist_ok=True)
+    with open(paths(root)["disabled"], "w", encoding="utf-8", newline="\n") as f:
+        f.write(now() + "\n")
+    print(f"dispatcher OFF for {root}. New sessions here start as normal sessions.\n"
+          "This session: stop following the dispatcher protocol; work directly (edit, build, test) "
+          "as the user asks. Don't start, review or integrate dispatcher tasks.")
+    if live:
+        print(f"still live: {', '.join(live)}; when they report, tell the user and leave the board as is.")
+
+
+def cmd_enable(a, root):
+    load_config(root)
+    if is_enabled(root):
+        print(f"dispatcher already ON for {root}")
+        return
+    os.remove(paths(root)["disabled"])
+    print(f"dispatcher ON for {root}. New sessions here start as the orchestrator.\n"
+          "This session: run `dispatcher protocol`, `dispatcher status` and `dispatcher next`, then "
+          "act as the orchestrator per the protocol (uncommitted edits made meanwhile are invisible "
+          "to workers until committed).")
 
 
 # --------------------------------------------------------------------------- mail between dispatchers
@@ -1524,6 +1573,18 @@ def cmd_integrate(a, root):
     sys.exit(integrate.run(root, a.id.upper()))
 
 
+def cmd_usage(a, root):
+    """Token usage per task and role from this checkout's Claude Code transcripts."""
+    sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+    import usage
+    ids = [i.upper() for i in a.ids] or None
+    if a.json:
+        recs = [r for r in usage.agents(root, a.since, a.transcripts) if not ids or r["task"] in ids]
+        print(json.dumps(recs, indent=2))
+        return
+    print("\n".join(usage.report(root, ids, a.since, a.tools, a.transcripts)))
+
+
 def main():
     for s in (sys.stdout, sys.stderr):  # Windows consoles default to cp1252; task text has any unicode
         try:
@@ -1553,6 +1614,9 @@ def main():
     p.add_argument("issues", nargs="?"); p.add_argument("--critical", action="store_true",
                                                         help="critical issues: counts as a failed round")
     sp.add_parser("recap")
+    sp.add_parser("enable", help="turn dispatcher mode back on in this checkout")
+    p = sp.add_parser("disable", help="turn dispatcher mode off in this checkout (board is kept)")
+    p.add_argument("--force", action="store_true", help="even with live workers/reviewers/integrations")
     p = sp.add_parser("protocol", help="print the orchestrator protocol or a reference topic")
     p.add_argument("topic", nargs="?")
     p = sp.add_parser("msg", help="mail between this repo's dispatchers")
@@ -1575,6 +1639,11 @@ def main():
     sp.add_parser("cleanup")
     sp.add_parser("lint")
     p = sp.add_parser("selftest"); p.add_argument("--quick", action="store_true", help="worker_check only")
+    p = sp.add_parser("usage", help="token usage per task/role/model from Claude Code transcripts")
+    p.add_argument("ids", nargs="*", help="only these tasks, e.g. T051 T049")
+    p.add_argument("--since", help="ISO date/time, e.g. 2026-10-14")
+    p.add_argument("--tools", action="store_true", help="also break down tool results per role")
+    p.add_argument("--json", action="store_true"); p.add_argument("--transcripts", help=argparse.SUPPRESS)
 
     a = ap.parse_args()
     root = os.path.normpath(a.root) if a.root else orchestrator_root()

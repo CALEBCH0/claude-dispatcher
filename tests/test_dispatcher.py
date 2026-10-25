@@ -214,6 +214,66 @@ class Lifecycle(Base):
         self.assertIn("SPAWN reviewer T002", out)
 
 
+class Usage(Base):
+    def setUp(self):
+        super().setUp()
+        cfg = os.path.join(self.tmp, "claude-config")
+        ENV["CLAUDE_CONFIG_DIR"] = cfg
+        self.addCleanup(ENV.pop, "CLAUDE_CONFIG_DIR", None)
+        slug = "".join(c if c.isalnum() else "-" for c in os.path.normpath(self.root))
+        self.proj = os.path.join(cfg, "projects", slug)
+
+    def transcript(self, rel, prompt, calls, meta=None):
+        """calls: [(model, input, cache_read, output)]; each call is written twice, like Claude Code
+        writes one line per content block, and its tool result is 400 chars."""
+        lines = [{"type": "user", "message": {"role": "user", "content": prompt}}]
+        for i, (model, inp, cr, out) in enumerate(calls):
+            u = {"input_tokens": inp, "cache_creation_input_tokens": 0, "cache_read_input_tokens": cr,
+                 "output_tokens": out}
+            msg = {"id": f"m{i}", "model": model, "usage": u,
+                   "content": [{"type": "tool_use", "id": f"{rel}{i}", "name": "Bash", "input": {}}]}
+            lines += [{"type": "assistant", "message": msg}] * 2
+            lines.append({"type": "user", "message": {"content": [
+                {"type": "tool_result", "tool_use_id": f"{rel}{i}", "content": "x" * 400}]}})
+        write(os.path.join(self.proj, rel + ".jsonl"), "\n".join(json.dumps(l) for l in lines) + "\n")
+        if meta:
+            write(os.path.join(self.proj, rel + ".meta.json"), json.dumps(meta))
+
+    def test_report_per_task_role_and_tools(self):
+        self.transcript("s1", "hi", [("claude-opus-5-5", 1000, 0, 100)])
+        self.transcript("s1/subagents/agent-w", "Dispatcher task T001. Your brief: b.md",
+                        [("claude-opus-5-5", 1_000_000, 0, 0), ("claude-opus-5-5", 0, 1_000_000, 1000)])
+        self.transcript("s1/subagents/agent-r", "Review dispatcher task T001. Brief: b.md",
+                        [("claude-sonnet-5-5", 10, 0, 10)], meta={"agentType": "dispatcher:reviewer"})
+        self.transcript("s1/subagents/agent-x", "look into it", [("claude-sonnet-5-5", 10, 0, 10)],
+                        meta={"agentType": "dispatcher:researcher", "description": "T002 research"})
+        out = self.cli("usage", "--tools")
+        worker = next(l for l in out.splitlines() if l.startswith("T001  worker"))
+        # 2 calls despite 4 assistant lines; $4 input + $0.20 cache read + $0.02 output
+        self.assertRegex(worker, r"opus-5-5\s+1\s+2\s+1\.0M.*4\.22")
+        self.assertIn("T001  reviewer", out)
+        self.assertIn("T002  researcher", out)
+        self.assertIn("-     orchestrator", out)
+        self.assertIn("worker: Bash 2x 200 (carried 100)", out)  # first result is re-sent once
+        self.assertNotIn("orchestrator", self.cli("usage", "t001"))
+        recs = json.loads(self.cli("usage", "T001", "--json"))
+        self.assertEqual(sorted(r["role"] for r in recs), ["reviewer", "worker"])
+
+    def test_integrate_records_usage_in_history(self):
+        self.cli("dispatch", "x", "--no-qc")
+        self.transcript("s1/subagents/agent-w", "Dispatcher task T001. Your brief: b.md",
+                        [("claude-haiku-5-5", 100, 0, 10)])
+        wt = self.fake_worker("T001", {"x.txt": "x\n"})
+        self.cli("worker-done", "T001", "--agent", "a1", "--worktree", wt)
+        self.assertIn("DONE T001", self.cli("integrate", "T001"))
+        rec = json.loads(git(self.root, "show", "main:.claude/history.jsonl").splitlines()[-1])
+        self.assertEqual(rec["usage"]["worker"]["calls"], 1)
+        self.assertEqual(rec["usage"]["worker"]["models"], ["claude-haiku-5-5"])
+
+    def test_no_transcripts(self):
+        self.assertIn("no Claude Code transcripts", self.cli("usage"))
+
+
 class Compact(Base):
     CONFIG = {"compact_after": 1}
 
@@ -265,6 +325,35 @@ class SessionStart(Base):
         wt = self.fake_worker("T001", {"x.txt": "x\n"})
         self.assertIsNone(self.hook(wt))
         self.assertIn("worker checkout", self.cli("status", cwd=wt, code=1))
+
+
+class Mode(Base):
+    def test_disable_then_enable(self):
+        self.assertIn("dispatcher OFF", self.cli("disable"))
+        self.assertIn("already OFF", self.cli("disable"))
+        self.assertIn("mode: OFF", self.cli("status"))
+        ctx = self.hook(self.root)
+        self.assertIn("Dispatcher mode is OFF", ctx)
+        self.assertNotIn("Which branch you serve", ctx)
+        self.assertIn("dispatcher ON", self.cli("enable"))
+        self.assertIn("already ON", self.cli("enable"))
+        self.assertNotIn("mode: OFF", self.cli("status"))
+        self.assertIn("Which branch you serve", self.hook(self.root))
+
+    def test_refuses_with_live_worker_unless_forced(self):
+        self.cli("dispatch", "x")
+        self.assertIn("T001 still have a live worker", self.cli("disable", code=1))
+        self.assertIn("still live: T001", self.cli("disable", "--force"))
+
+    def test_session_start_reconciles_while_off(self):
+        self.cli("dispatch", "x")
+        self.cli("disable", "--force")
+        self.hook(self.root, "startup")
+        self.assertEqual(self.board()["tasks"]["T001"]["status"], "INTERRUPTED")
+
+    def test_needs_config(self):
+        os.remove(os.path.join(self.root, ".claude", "dispatcher.json"))
+        self.assertIn("no dispatcher config", self.cli("disable", code=1))
 
 
 class TwoCheckouts(Base):
@@ -401,6 +490,12 @@ class Peers(TwoCheckouts):
     def test_session_start_records_start_time(self):
         self.hook(self.b, "startup")
         self.assertNotIn("never recorded", self.cli("peer", "candidates"))
+
+    def test_other_board_shows_dispatcher_off(self):
+        self.cli("new", "y", cwd=self.b)  # gives b a board
+        self.cli("disable", cwd=self.b)
+        self.assertIn("(b, dispatcher off)", self.cli("status"))
+        self.assertNotIn("mode: OFF", self.cli("status"))
 
 
 if __name__ == "__main__":

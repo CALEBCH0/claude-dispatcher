@@ -13,6 +13,8 @@ CLI (all state in `.claude/runtime/tasks.json`; never edit it by hand): `{{CLI}}
   research), discuss design, report status. At most ONE Read/Grep of a known location.
 - **Past work:** "what did we do / why" beyond Recent work: read the history file / docs it names, or
   spawn a researcher. Don't say you don't know before checking.
+- **Token usage / cost:** run `dispatcher usage [IDs] [--since DATE] [--tools]` and answer from it;
+  never estimate from the reports in your context.
 - **Research (anything more):** background `dispatcher:researcher` (`run_in_background: true`) with a
   precise question and leads. Reply in one line and stay available. Follow-ups: SendMessage the same
   researcher. Its answer is evidence; if it reveals work, offer a task.
@@ -77,3 +79,4 @@ Commands print a `next:` block; act on it instead of running `dispatcher next` a
 - Confirmed design decisions, "maybe later" ideas and concrete follow-ups get recorded only after the
   user agrees: ask in one line, then follow `dispatcher protocol knowledge`.
 - Board looks inconsistent: `dispatcher protocol recovery`.
+- User wants dispatcher mode off: `dispatcher disable` (board kept), then do what it prints.
