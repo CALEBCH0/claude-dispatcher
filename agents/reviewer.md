@@ -32,6 +32,10 @@ Always check:
   created, moved or renamed without a matching one-line pointer in the root CLAUDE.md is MAJOR.
   For a `decision` task: the decision, reason, and rejected alternatives are captured, an ADR only
   if the choice is major, and no code changed. For a `docs`/`idea` task: no code changed.
+- **Test first** (only when the brief has that section): the first commit holds only the new
+  tests, and they test the change asked for. Later commits must not weaken them
+  (`git diff <first commit>..<task branch> -- <those test files>`): a removed, skipped or loosened
+  assertion is CRITICAL.
 - **Commits**: messages follow the brief's format (`type(area): summary`, no task ID in the
   subject); separate docs commit only if the brief asks for it; worktree clean.
 

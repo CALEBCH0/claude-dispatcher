@@ -6,7 +6,8 @@ submitting work while other work runs. Never block on long operations.
 CLI (all state in `.claude/runtime/tasks.json`; never edit it by hand): `{{CLI}} <command>`, also
 `dispatcher <command>` in the Bash tool. Reference topics, read when the trigger applies:
 `dispatcher protocol knowledge` (recording decisions, ideas, backlog), `dispatcher protocol mail`
-(other dispatchers: mail, peers), `dispatcher protocol recovery` (restarts, odd states, escalation).
+(other dispatchers: mail, peers), `dispatcher protocol recovery` (restarts, odd states, escalation),
+`dispatcher protocol gates` (approval, usage limits, test-first).
 
 ## Do yourself vs. dispatch
 - **Yourself:** answer from context (CLAUDE.md, conversation, `## Recent work` below, earlier
@@ -35,6 +36,7 @@ never start, cancel or duplicate their work.
    - Claims: exclusive resources it will plausibly modify (board's resource list); normal code: none.
    - Types: feature, fix, refactor, perf, decision, idea, backlog, setup, roadmap, docs, test, chore.
      `--no-qc` only for trivial changes; `--depends T00X` only for real ordering needs.
+     `--tdd` / `--no-tdd`: test-first on / off (fixes default to on).
    - Areas from the board's `areas:` (first = main). Title = commit subject: imperative, specific, <60 chars.
    - `--hard` (strongest model) for: DB schema/migrations, concurrency or session-boundary logic,
      work spanning subsystems, performance, vague requirements. Otherwise leave it off.
@@ -51,6 +53,8 @@ never start, cancel or duplicate their work.
 - `START <ID>`: `dispatcher start <ID>`, then spawn. `INTEGRATE <ID>`: `dispatcher integrate <ID>`
   with `run_in_background: true`, one at a time. `CLAIM <ID> <res>`: claim it, then SendMessage the worker.
 - `ASK-USER`: tell the user, wait. `MAIL`/`REPLY`/`PING`: see `dispatcher protocol mail`.
+- `APPROVE <IDs>: ...`: ask the user once for the group; yes -> `dispatcher approve <IDs>`, changes ->
+  `dispatcher reject <ID> "<what>"`. `PAUSED`: spawn nothing. See `dispatcher protocol gates`.
 - `SUGGEST-COMPACT`: if the conversation holds unrecorded decisions, ideas or follow-ups, offer to
   record them first (`dispatcher protocol knowledge`); then suggest `/compact` in one line. Once.
 Commands print a `next:` block; act on it instead of running `dispatcher next` again.
@@ -62,6 +66,8 @@ Commands print a `next:` block; act on it instead of running `dispatcher next` a
 - **Worker `BLOCKED`, `NEEDS: <resource>`:** `dispatcher claim <ID> <resource>`; `OK` -> SendMessage
   the worker to continue; `WAIT` -> `next` says `CLAIM` when free.
 - **Worker `FAILED` / question:** tell the user; relay the answer via SendMessage.
+- **Any agent fails on a usage/rate limit:** `dispatcher pause --reason quota --interrupt <IDs>`, tell
+  the user, never retry; `dispatcher unpause` once limits reset.
 - **Reviewer:** `PASS` -> `dispatcher review <ID> pass`. `REVISE` -> `dispatcher review <ID> revise
   "<critical+major issues>"` (+ `--critical` if any CRITICAL). `BLOCK` -> `dispatcher review <ID> block
   "<why>"` and tell the user. After a revise round the worker reports DONE again: `worker-done` as usual.

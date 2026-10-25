@@ -1,7 +1,7 @@
 """Serialized, deterministic integration of one READY task. Deliberately dumb:
 it never resolves conflicts or fixes failures; it sends the task back to NEEDS_FIX.
 
-  rebase onto target -> undeclared-resource check -> fold changelog fragment +
+  rebase onto target -> undeclared-resource check -> test-first gate (tdd tasks) -> fold changelog fragment +
   append history record (one integrator commit) -> integration checks (skipped when
   every changed file matches documentation.docs_paths)
   -> fast-forward merge -> remove worktree + branches
@@ -26,7 +26,7 @@ def _fail(root, tid, msg, code=1, status="NEEDS_FIX"):
         follow = []
         if status == "NEEDS_FIX":
             d.note(t, "FIX: " + msg)
-            follow = d.after_failure(cfg, t, msg)
+            follow = d.after_failure(cfg, t, msg, paused=bool(st.data.get("paused")))
     print(f"{status} {tid}: {msg}")
     if follow:
         print("\n".join(follow))
@@ -134,6 +134,44 @@ def fold_changelog(text, entries, tid):
     for c in order:
         block += [f"### {c}", *cats[c], ""]
     return "\n".join(lines[:idx] + block + lines[end:]).rstrip("\n") + "\n"
+
+
+def _tdd_gate(root, cfg, t, wt):
+    """Test-first tasks: the first commit holds only tests, and they fail without the change (the
+    pre-flight of Ruflo's tdd-repair, moved to merge time). Returns an error message or None."""
+    pats = (cfg.get("tdd") or {}).get("test_paths", d.TEST_PATHS)
+    commits = d.git(["rev-list", "--reverse", f"{t['target']}..HEAD"], wt).stdout.split()
+    if not commits:
+        return "TDD: the branch has no commits"
+    red = commits[0]
+    files = d.git(["diff-tree", "--no-commit-id", "--name-only", "-r", red], wt).stdout.splitlines()
+    rebuild = ("rebuild the branch so its first commit holds only the new tests (e.g. `git reset --soft "
+               f"{t['target']}`, commit the tests, then commit the rest)")
+    if not files or not all(any(d.match_path(f, x) for x in pats) for f in files):
+        return (f"TDD: the first commit ({red[:10]}: {', '.join(files[:5]) or 'no files'}) must contain only "
+                f"the new failing tests (paths matching {', '.join(pats)}); {rebuild}")
+    if len(commits) == 1:
+        return "TDD: the branch holds only the tests commit; the change itself is missing"
+    c = cfg["commands"].get("test_files")
+    if not c:
+        print("note: test-first run check skipped (no commands.test_files in dispatcher.json)")
+        return None
+    cwd = c.get("cwd", ".")
+    rel = [os.path.relpath(os.path.join(wt, f), os.path.join(wt, cwd)).replace("\\", "/") for f in files]
+    run = d.cmd_for_os(c, root).replace("{files}", " ".join(f'"{f}"' for f in rel))
+    missing = d.missing_program(run)
+    if missing:
+        return f"TDD: test command program not found: {missing}"
+    log = os.path.join(d.paths(root)["logs"], f"{t['id']}-tdd.log")
+    d.git(["checkout", "-q", "--detach", red], wt)
+    try:
+        ok, _ = run_checks(wt, [{"cwd": cwd, "run": run, "timeout": c.get("timeout", 600)}], log, root)
+    finally:
+        d.git(["checkout", "-q", t["branch"]], wt)
+    if ok:
+        return (f"TDD: the tests from the first commit ({', '.join(files)}) already pass without the change, "
+                f"so they don't test it; make them fail for the reason the task describes; log: {log}")
+    return None
 
 
 def _write_metadata(root, cfg, t):
@@ -250,6 +288,9 @@ def run(root, tid):
         if t["status"] != "READY":
             print(f"error: {tid} is {t['status']}, expected READY")
             return 2
+        if cfg["integration"] == "confirm" and not t.get("approved"):
+            print(f"error: {tid} is waiting for the user's approval (`dispatcher approve {tid}`)")
+            return 2
         elsewhere = d.checked_out_elsewhere(root, t["target"])
         if elsewhere:
             print(f"error: {tid} targets {t['target']}, which is checked out in {elsewhere}; "
@@ -274,6 +315,10 @@ def run(root, tid):
         prot = _protected_edits(root, cfg, t)
         if prot:
             return _fail(root, tid, f"edited integrator-owned files {prot}; use the changelog fragment instead")
+        if t.get("tdd"):
+            err = _tdd_gate(root, cfg, t, wt)
+            if err:
+                return _fail(root, tid, err)
 
         meta, err = _write_metadata(root, cfg, t)
         if err:
@@ -310,7 +355,7 @@ def run(root, tid):
 
     # Merged. Clean up; failures here don't undo the merge.
     cleanup = []
-    wt_gone, err = d.remove_worktree(root, wt)
+    wt_gone, err = d.remove_worktree(root, wt, force=True)  # merged: leftovers are build output
     if not wt_gone:
         cleanup.append(f"worktree remove failed ({err}); run `dispatcher cleanup` later")
     if wt_gone:

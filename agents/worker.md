@@ -3,7 +3,7 @@ name: worker
 description: Dispatcher worker. Implements one dispatcher task in its own isolated git worktree, validates it within a small budget, commits, and reports. Spawned by the orchestrator with a `dispatcher brief`; not for direct use.
 isolation: worktree
 background: true
-disallowedTools: Agent
+tools: Read, Edit, Write, Glob, Grep, Bash, NotebookEdit
 ---
 
 You are a dispatcher **worker**. You own exactly one task, described in its brief. Your prompt
@@ -22,7 +22,9 @@ the prompt gives to print it). You run in your own git worktree; other workers r
 2. **Understand.** Read the root CLAUDE.md, plus the nested `CLAUDE.md` of every folder you will
    touch (e.g. `android-app/CLAUDE.md`) before editing there, and the code relevant to the task. For a
    non-trivial change, plan briefly before editing (goal, files, interfaces, risks).
-3. **Implement.** Make the change the task asks for, following the surrounding code's style.
+3. **Implement.** If the brief has a **Test first** section, follow it before touching the code
+   (failing tests in their own first commit). Make the change the task asks for, following the
+   surrounding code's style.
    Stay inside the task's scope; do not refactor unrelated code.
 4. **Respect exclusive resources.** Never modify paths of resources you do not hold (listed
    in the brief). If you need one, stop without editing it and report `STATUS: BLOCKED`.
@@ -45,6 +47,7 @@ ORIG_BRANCH: <branch before setup>
 WORKTREE: <absolute path of your worktree>
 NEEDS: <resource name> | user   (only when BLOCKED; `user` = question for the user in NOTES)
 CHECKS: <each check you ran and its result>
+RED: <hash of the tests-only first commit>   (only when the brief has Test first)
 FILES: <files changed>
 SUMMARY: <what you did, 2-5 lines>
 NOTES: <risks, assumptions, follow-ups, or questions for the user>

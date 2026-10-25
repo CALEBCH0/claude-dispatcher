@@ -16,13 +16,13 @@ YOU -> ORCHESTRATOR (main session, dispatch only)
 | Path | Role |
 |---|---|
 | `hooks/hooks.json` + `scripts/session_start.py` | Injects `protocol.md` + the live task board + recent work into the **main** session on startup/resume/clear/compact, only in repos with `.claude/dispatcher.json`, kept under Claude Code's 10,000-char hook limit (beyond it the text is replaced by a 2KB preview). Silent in subagents and worker checkouts. On startup/resume it reconciles state (dead workers -> `INTERRUPTED`). |
-| `protocol/*.md` | Reference topics the orchestrator reads on demand (`dispatcher protocol knowledge|mail|recovery`), keeping the always-loaded protocol small. |
+| `protocol/*.md` | Reference topics the orchestrator reads on demand (`dispatcher protocol knowledge|mail|recovery|gates`), keeping the always-loaded protocol small. |
 | `scripts/dispatcher.py` (`bin/dispatcher`) | State machine + lock scheduler. Atomic writes, file lock. |
 | `scripts/integrate.py` | The integrator. Never resolves conflicts or fixes failures; sends the task back to `NEEDS_FIX`. |
-| `agents/worker.md` | `isolation: worktree`, `background: true`, no Agent tool. |
+| `agents/worker.md` | `isolation: worktree`, `background: true`, tool allowlist (Read, Edit, Write, Glob, Grep, Bash, NotebookEdit): no Agent tool and none of the user's MCP tools, whose names and instructions would otherwise ride along in every worker's context. A project whose workers need an MCP tool can override the agent in `.claude/agents/`. |
 | `agents/reviewer.md` | Read-only, fresh-context QC. PASS / REVISE / BLOCK. |
 | `agents/researcher.md` | Read-only background code search (Sonnet). The orchestrator delegates any lookup beyond one known Read/Grep, so it stays free while research runs. Resumable for follow-ups. |
-| `skills/init`, `status`, `recover`, `enable`, `disable` | `/dispatcher:init`, `/dispatcher:status`, `/dispatcher:recover`, `/dispatcher:enable`, `/dispatcher:disable`. |
+| `skills/init`, `status`, `recover`, `enable`, `disable`, `tdd` | `/dispatcher:init`, `/dispatcher:status`, `/dispatcher:recover`, `/dispatcher:enable`, `/dispatcher:disable`, `/dispatcher:tdd "<request>"` (dispatch test-first). |
 
 ## Task lifecycle
 `QUEUED -> RUNNING -> REVIEW -> READY -> INTEGRATING -> DONE`, plus `BLOCKED`, `NEEDS_FIX`,
@@ -69,6 +69,7 @@ The history record's `docs` field comes from the final diff.
 | `CHANGELOG.md`, `.changes/`, history JSONL | yes | written only by the integrator / fragments by workers |
 | `.claude/settings.json` | project choice | `{"worktree": {"baseRef": "head"}}`, optionally `attribution` (init asks) |
 | `.worktreeinclude` | yes | gitignored files builds need (e.g. `local.properties`) |
+| `.claude/dispatcher.md` | yes | optional project notes for the dispatcher (below) |
 | `.claude/dispatcher.local.json` | **no** | optional machine-specific overrides (dicts merge, lists replace) |
 | `.claude/runtime/` | **no** | `tasks.json`, logs (machine-local) |
 | `.claude/worktrees/` | **no** | worker checkouts |
@@ -137,10 +138,44 @@ git worktree add ../proj-ml v1-ml     # then start Claude in ../proj-ml
 - Upgrading from a shared board (≤0.9): tasks other checkouts created on the primary board stay
   there; finish or cancel them from the primary checkout's session.
 
+## Project notes: `.claude/dispatcher.md`
+Rules for how the dispatcher works in this project live here, not in CLAUDE.md, which other tools
+and people read too. The session-start hook adds the file after the protocol, capped at 1500 chars,
+with a heading saying it takes precedence over CLAUDE.md for dispatcher matters. Only its
+`## Workers` section (capped at 800) goes into worker briefs. `/dispatcher:init` puts its overrides
+for conflicting CLAUDE.md instructions here instead of editing CLAUDE.md. `status` shows the file.
+
+## Gates
+- **Approval before merge** (`"integration": "confirm"`; `"auto"`, the default when unset, merges as
+  soon as checks pass). Reviewed tasks stay `READY (awaiting approval)`. `next` prints one
+  `APPROVE <IDs> [backlog]: <titles> (+ins -del, files)` line per group: tasks sharing a backlog
+  entry or main area. A group waits while a task of the same backlog entry is still being worked on,
+  so a feature is approved once. `dispatcher approve <IDs>` lets them integrate; `dispatcher reject
+  <ID> "<changes>"` sends one back to its worker. Any later change needs a new approval.
+- **Test-first** (a `tdd` section in dispatcher.json: `types`, default `["fix"]`, and `test_paths`,
+  plus `commands.test_files`, a command running only `{files}`). Tasks of those types, or any task
+  dispatched with `--tdd` / `/dispatcher:tdd`, get a "Test first" brief section: write the failing
+  tests, commit them alone, then the change. At merge the integrator requires the first commit to
+  hold only test files, checks it out and runs `test_files` on them, and sends the task back if they
+  pass there (adapted from Ruflo's tdd-repair pre-flight). The full `integration_check` covers
+  green. The reviewer flags tests weakened after the first commit. `--no-tdd` opts out.
+- **Usage limits.** When an agent dies on a usage or rate limit, the orchestrator runs `dispatcher
+  pause --reason quota --interrupt <IDs>`: those tasks become `INTERRUPTED` without counting a
+  failed round, and `next` spawns nothing (integration, which uses no model, continues) until
+  `dispatcher unpause`.
+- **Dependencies.** `--depends` must name existing, non-cancelled tasks; `set <ID> depends=...`
+  checks for cycles. A task whose dependency is cancelled gets an `ASK-USER` line instead of
+  waiting forever.
+- **Cleanup** keeps worktrees with uncommitted changes and cancelled tasks' unmerged branches unless
+  `dispatcher cleanup --force`.
+
 ## Cost
 The orchestrator re-reads its whole conversation on every request, so it dominates cost. v0.11:
 - **Brief files.** `start`/`dispatch` write the brief to `.claude/runtime/briefs/<ID>.md` and print
   only `SPAWN worker <ID> model=<m>` + a short pointer prompt; worker and reviewer read the file.
+- **Related past work.** Briefs list up to 5 merged tasks from the history index that share an
+  area or title words with the task (about 1.2 KB at most, marked as possibly stale), so workers
+  find prior art without searching.
 - **One call per event.** `worker-done`, `review <ID> pass|revise|block`, `integrate` record the
   event, move the task on, and print what to do plus a `next:` block.
 - **Models.** Discussion and decisions stay on the session's model (the orchestrator); implementation

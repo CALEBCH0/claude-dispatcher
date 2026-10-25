@@ -4,7 +4,8 @@ description: Show the dispatcher task board - running, queued, blocked and integ
 ---
 
 Run both and summarize for the user in a few lines (group by status; call out anything
-needing their attention: BLOCKED, NEEDS_FIX, INTERRUPTED, review BLOCK, dirty checkout; mention
+needing their attention: BLOCKED, NEEDS_FIX, INTERRUPTED, review BLOCK, READY (awaiting approval),
+`mode: PAUSED`, dirty checkout; mention
 the `checkout:` line's branch/target, other dispatchers' active tasks, `peers:` and `mail:` lines):
 
 ```

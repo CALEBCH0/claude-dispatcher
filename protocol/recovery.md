@@ -13,5 +13,7 @@
 - Board looks inconsistent: `dispatcher reconcile` (`--source startup` only if the session that
   spawned the workers is gone), `git worktree list`, `dispatcher status`; report worktrees under
   `.claude/worktrees/` that no active task references, and offer (never do unasked) cleanup.
-- `dispatcher cleanup` removes worktrees, merged branches and brief files of finished tasks.
+- `dispatcher cleanup` removes worktrees, merged branches and brief files of finished tasks. It keeps
+  worktrees with uncommitted changes and cancelled tasks' unmerged branches; `--force` (only when the
+  user agrees) removes those too.
 - Manual commands still exist: `set`, `rebase`, `brief`, `start`, `salvage`, `next`.

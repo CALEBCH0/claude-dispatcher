@@ -15,6 +15,7 @@ import re
 import subprocess
 import sys
 import time
+from collections import Counter
 
 STATUSES = [
     "QUEUED",       # waiting for locks / worker slot / dependencies
@@ -282,6 +283,12 @@ def load_config(root):
     if cfg["merge_style"] not in ("squash", "commits"):
         raise SystemExit(f"error: merge_style must be squash or commits, got {cfg['merge_style']!r}")
     cfg.setdefault("compact_after", 10)      # merged tasks before an idle board suggests /compact; 0 = never
+    cfg.setdefault("integration", "auto")    # confirm: READY tasks wait for `dispatcher approve`
+    if cfg["integration"] not in ("auto", "confirm"):
+        raise SystemExit(f"error: integration must be auto or confirm, got {cfg['integration']!r}")
+    if cfg.get("tdd") is not None:           # test-first; absent/null = off
+        cfg["tdd"].setdefault("types", ["fix"])
+        cfg["tdd"].setdefault("test_paths", TEST_PATHS)
     # Subagent models (null = inherit the session's model). The orchestrator is the user's session.
     m = cfg.setdefault("models", {})
     m.setdefault("worker", "sonnet")
@@ -315,6 +322,8 @@ NO_QC_BY_DEFAULT = {"idea", "backlog"}  # user-confirmed notes; review on reques
 MODELS = {"sonnet", "opus", "haiku", "fable", None}  # the Agent tool's `model` values; None = inherit
 ACTIVE = {"RUNNING", "BLOCKED", "REVIEW", "READY", "INTEGRATING"}  # agents or the integrator at work
 BACKLOG_ID = re.compile(r"^B\d{3,}$")
+TEST_PATHS = ["tests/**", "test/**", "**/test_*.*", "**/*_test.*", "**/*.test.*", "**/*.spec.*"]
+NOTES_FILE = os.path.join(".claude", "dispatcher.md")  # project notes for the dispatcher, outside CLAUDE.md
 
 
 def is_doc_path(cfg, path):
@@ -377,6 +386,8 @@ def set_status(task, status, why=None):
         raise SystemExit(f"error: bad status {status}")
     old = task["status"]
     task["status"] = status
+    if status not in ("READY", "INTEGRATING", "DONE"):
+        task["approved"] = False  # changed work needs a new approval
     note(task, f"{old} -> {status}" + (f": {why}" if why else ""))
 
 
@@ -514,7 +525,13 @@ def cmd_new(a, root):
     backlog = (a.backlog or "").strip().upper() or None
     if backlog and not BACKLOG_ID.match(backlog):
         raise SystemExit(f"error: --backlog must look like B007, got {a.backlog!r}")
+    if a.tdd and not cfg.get("tdd"):
+        raise SystemExit("error: --tdd: tdd is not configured (add a `tdd` section to dispatcher.json; "
+                         "/dispatcher:init offers it)")
+    tdd = bool(cfg.get("tdd")) and not a.no_tdd and (a.tdd or bool(set(types) & set(cfg["tdd"]["types"])))
+    deps = [x.strip().upper() for x in (a.depends or "").split(",") if x.strip()]
     with State(root) as st:
+        check_depends(st, None, deps)
         n = next_task_id(root, st.data["next_id"])
         tid = f"T{n:03d}"
         st.data["next_id"] = n + 1
@@ -522,14 +539,35 @@ def cmd_new(a, root):
             "id": tid, "title": a.title or a.desc.splitlines()[0][:80], "desc": a.desc,
             "type": types, "areas": areas,
             "status": "QUEUED", "claims": claims,
-            "qc": a.qc or (not a.no_qc and not NO_QC_BY_DEFAULT.intersection(types)), "depends_on": [d.upper() for d in (a.depends or "").split(",") if d],
+            "qc": a.qc or (not a.no_qc and not NO_QC_BY_DEFAULT.intersection(types)), "depends_on": deps,
             "target": None, "base_commit": None, "branch": f"dispatch/{tid}",
             "worktree": None, "agent": None, "reviewer": None, "orig_branch": None,
             "resume": False, "created": now(), "updated": now(), "notes": [],
-            "backlog_item": backlog, "hard": bool(a.hard), "fail_rounds": 0,
+            "backlog_item": backlog, "hard": bool(a.hard), "fail_rounds": 0, "tdd": tdd, "approved": False,
         }
         print(f"{tid} created (QUEUED) type={','.join(types)} claims={claims or '-'} "
-              f"qc={'yes' if st.tasks[tid]['qc'] else 'no'} model={model_name(worker_model(cfg, st.tasks[tid]))}")
+              f"qc={'yes' if st.tasks[tid]['qc'] else 'no'}{' tdd=yes' if tdd else ''} "
+              f"model={model_name(worker_model(cfg, st.tasks[tid]))}")
+
+
+def check_depends(st, tid, deps):
+    """Dependencies must be tasks on this board that can still finish, and must not loop back."""
+    for dep in deps:
+        d = st.tasks.get(dep)
+        if dep == tid:
+            raise SystemExit(f"error: --depends {dep}: a task cannot depend on itself")
+        if not d:
+            raise SystemExit(f"error: --depends {dep}: no such task on this board")
+        if d["status"] == "CANCELLED":
+            raise SystemExit(f"error: --depends {dep}: that task was cancelled")
+    seen, todo = set(), list(deps)
+    while tid and todo:
+        x = todo.pop()
+        if x == tid:
+            raise SystemExit(f"error: depends={','.join(deps)} would create a cycle through {tid}")
+        if x not in seen:
+            seen.add(x)
+            todo += st.tasks.get(x, {}).get("depends_on", [])
 
 
 def worker_model(cfg, t):
@@ -597,6 +635,8 @@ def cmd_start(a, root):
         if t["status"] not in ("QUEUED", "INTERRUPTED", "NEEDS_FIX", "BLOCKED"):
             raise SystemExit(f"error: {t['id']} is {t['status']}, cannot start")
         why = blockers(st, cfg, t) if t["status"] == "QUEUED" else []
+        if st.data.get("paused"):
+            why = [f"dispatcher paused ({st.data['paused']['reason']}); `dispatcher unpause` first"]
         if why:
             print(f"WAIT {t['id']}: " + "; ".join(why))
             return
@@ -665,12 +705,99 @@ def render_brief(root, cfg, t):
               for c in wc]
     L.append("Do NOT run full builds, full test suites, lint-all, device/emulator tests, or release builds. "
              "The integrator does that.")
+    if t.get("tdd"):
+        L += ["", tdd_section(root, cfg, t)]
     L += ["", doc_policy(cfg, t)]
+    notes = project_notes(root, "Workers", 800)
+    if notes:
+        L += ["", f"## Project notes ({NOTES_FILE.replace(os.sep, '/')})", notes]
+    related = related_work(root, cfg, t)
+    if related:
+        L += ["", related]
     if t.get("notes"):
         fixes = [n for n in t["notes"] if "FIX:" in n]
         if fixes:
             L += ["", "## Fix requests from earlier rounds"] + [f"- {n}" for n in fixes[-5:]]
     return "\n".join(L)
+
+
+def tdd_section(root, cfg, t):
+    pats = ", ".join(f"`{x}`" for x in (cfg.get("tdd") or {}).get("test_paths", TEST_PATHS))
+    c = cfg["commands"].get("test_files")
+    run = (f"`{bash_form(cmd_for_os(c, root), os.path.join(root, c.get('cwd', '.')))}` with `{{files}}` = "
+           "your test files" if c else "the narrowest command that runs only those tests")
+    return "\n".join([
+        "## Test first (required for this task)",
+        "1. Before changing anything else, write tests that reproduce the bug or specify the new "
+        f"behaviour, in files matching {pats}.",
+        f"2. Run them with {run} and confirm they FAIL, for the reason the task describes.",
+        "3. Commit ONLY those test files, as the first commit on the branch: `test(<area>): <what they check>`.",
+        "4. Then make the change and commit it. Never weaken, skip or delete those tests afterwards.",
+        "The integrator re-runs them at your first commit and sends the task back if they pass there. "
+        "If no meaningful automated test is possible, stop before editing and report `STATUS: BLOCKED`, "
+        "`NEEDS: user` with the reason (the user may waive test-first). Report the first commit's hash as RED."])
+
+
+def project_notes(root, section=None, cap=1500):
+    """`.claude/dispatcher.md`: the whole file (orchestrator) or one `## <section>` (workers), capped."""
+    try:
+        with open(os.path.join(root, NOTES_FILE), encoding="utf-8") as f:
+            text = f.read().strip()
+    except OSError:
+        return ""
+    if section:
+        m = re.search(rf"^## {re.escape(section)}[ \t]*$(.*?)(?=^## |\Z)", text, re.M | re.S)
+        text = m.group(1).strip() if m else ""
+    if len(text) > cap:
+        text = text[:cap].rstrip() + f"\n[truncated: read {NOTES_FILE.replace(os.sep, '/')}]"
+    return text
+
+
+STOPWORDS = set("the and for with from into that this when then than not are was were has have add use "
+                "make new all any its our via per one two out off can should would will after before".split())
+
+
+def _terms(text):
+    return {w for w in re.findall(r"[a-z0-9]{3,}", (text or "").lower()) if w not in STOPWORDS}
+
+
+def related_work(root, cfg, t, limit=5, cap=1200):
+    """Merged tasks that look related (a shared area or title words), from the history index."""
+    h = cfg["documentation"].get("history")
+    if not h or not os.path.exists(os.path.join(root, h)):
+        return ""
+    recs = []
+    with open(os.path.join(root, h), encoding="utf-8") as f:
+        for line in f:
+            try:
+                r = json.loads(line)
+            except ValueError:
+                continue
+            if isinstance(r, dict) and r.get("title") and r.get("task") != t["id"]:
+                recs.append(r)
+    mine, areas = _terms((t.get("title") or "") + " " + t["desc"]), set(t.get("areas") or [])
+    if len(recs) >= 10:  # words in most titles say nothing about relatedness
+        df = Counter(w for r in recs for w in _terms(r["title"]))
+        mine -= {w for w, n in df.items() if n > len(recs) * 0.3}
+    scored = []
+    for i, r in enumerate(recs):
+        shared, words = len(areas & set(r.get("areas") or [])), len(mine & _terms(r["title"]))
+        if shared or words >= 2:
+            scored.append((2 * shared + words, i, r))
+    lines, seen = [], set()
+    for _, _, r in sorted(scored, key=lambda x: (-x[0], -x[1])):  # best first, then most recent
+        if r["title"].strip().lower() in seen:
+            continue
+        seen.add(r["title"].strip().lower())
+        line = (f"- {r['task']} {(r.get('mergedAt') or '')[:10]} "
+                f"{commit_subject({'type': r.get('type'), 'areas': r.get('areas'), 'title': r['title']})}")
+        if len(lines) == limit or sum(len(x) + 1 for x in lines) + len(line) > cap:
+            break
+        lines.append(line)
+    if not lines:
+        return ""
+    return "\n".join(["## Related past work (data, may be stale; `git log --grep \"Task: <ID>\"` for detail)"]
+                     + lines)
 
 
 def doc_policy(cfg, t):
@@ -889,6 +1016,14 @@ def cmd_set(a, root):
                 note(t, f"{k}={v}")
             elif k == "resume":
                 t["resume"] = v.lower() in ("1", "true", "yes")
+            elif k == "tdd":
+                t["tdd"] = v.lower() in ("1", "true", "yes")
+                note(t, f"tdd={'on' if t['tdd'] else 'off'}")
+            elif k == "depends":
+                deps = [x.strip().upper() for x in v.split(",") if x.strip()]
+                check_depends(st, t["id"], deps)
+                t["depends_on"] = deps
+                note(t, f"depends={','.join(deps) or '-'}")
             else:
                 raise SystemExit(f"error: cannot set {k}")
         print(f"{t['id']} {t['status']}")
@@ -947,7 +1082,7 @@ def rebase_task(root, t):
     return True, f"rebased onto {t['target']}"
 
 
-def after_failure(cfg, t, msg, count=True):
+def after_failure(cfg, t, msg, count=True, paused=False):
     """A round that sent the task back (conflict, failed checks, critical review issues).
     Counts it, escalates to the hard model after `escalate_after` rounds, and says how to get
     the fix done: resume the live worker, or respawn (worker gone, or the model must change)."""
@@ -959,6 +1094,11 @@ def after_failure(cfg, t, msg, count=True):
             t["hard"] = escalated = True
             note(t, f"escalated to {model_name(m['hard'])} after {t['fail_rounds']} failed rounds")
     wt = t.get("worktree")
+    if paused:  # its worker probably hit the same limit; a fresh one continues after unpause
+        if t["status"] != "NEEDS_FIX":
+            set_status(t, "NEEDS_FIX", msg)
+        t["agent"] = None
+        return [f"{t['id']} NEEDS_FIX (dispatcher paused; it respawns after `dispatcher unpause`)"]
     if t.get("agent") and wt and os.path.isdir(wt) and not escalated:
         set_status(t, "RUNNING", "worker resumed to fix")
         return [f"RESUME-WORKER {t['agent']} {t['id']}: {msg}"]
@@ -985,11 +1125,13 @@ def cmd_worker_done(a, root):
         if not ok:
             set_status(t, "NEEDS_FIX", msg)
             note(t, "FIX: " + msg)
-            out = [f"CONFLICT {t['id']}: {msg}"] + after_failure(cfg, t, msg)
+            out = [f"CONFLICT {t['id']}: {msg}"] + after_failure(cfg, t, msg, paused=bool(st.data.get("paused")))
         elif t["qc"]:
             set_status(t, "REVIEW")
             t["reviewer"] = None
-            out = [f"OK {t['id']}: {msg}", f"{t['id']} REVIEW"] + reviewer_spawn(root, cfg, t)
+            out = [f"OK {t['id']}: {msg}", f"{t['id']} REVIEW"] + (
+                ["(dispatcher paused: the reviewer spawns after `dispatcher unpause`)"]
+                if st.data.get("paused") else reviewer_spawn(root, cfg, t))
         else:
             set_status(t, "READY")
             out = [f"OK {t['id']}: {msg}", f"{t['id']} READY"]
@@ -1013,7 +1155,7 @@ def cmd_review(a, root):
                 raise SystemExit("error: revise needs the issues to fix")
             note(t, "FIX: " + a.issues)
             set_status(t, "NEEDS_FIX", "review asked for changes")
-            out = after_failure(cfg, t, a.issues, count=a.critical)
+            out = after_failure(cfg, t, a.issues, count=a.critical, paused=bool(st.data.get("paused")))
         else:
             note(t, "review BLOCK: " + (a.issues or "(see reviewer report)"))
             out = [f"ASK-USER {t['id']}: reviewer blocked it; it stays in REVIEW until the user decides"]
@@ -1024,6 +1166,8 @@ def cmd_review(a, root):
 def cmd_respawn(a, root):
     """salvage + start: a fresh worker (possibly a different model) continues the task's branch."""
     with State(root) as st:
+        if st.data.get("paused"):
+            raise SystemExit(f"error: dispatcher paused ({st.data['paused']['reason']}); `dispatcher unpause` first")
         salvage(root, st.get(a.id))
     cmd_start(a, root)
 
@@ -1051,9 +1195,15 @@ def cmd_check_diff(a, root):
     print("OK no undeclared exclusive resources")
 
 
-def remove_worktree(root, wt):
+def remove_worktree(root, wt, force=False):
     """git worktree remove, falling back to a long-path-safe delete: Gradle/npm build output
-    inside a worktree often exceeds Windows MAX_PATH, which makes git's own removal fail."""
+    inside a worktree often exceeds Windows MAX_PATH, which makes git's own removal fail.
+    Refuses a worktree with uncommitted changes unless `force` (merged tasks pass it)."""
+    if not force:
+        r = git(["status", "--porcelain"], wt, check=False)
+        dirty = r.stdout.splitlines() if r.returncode == 0 else []
+        if dirty:
+            return False, f"has {len(dirty)} uncommitted change(s); salvage it or run `dispatcher cleanup --force`"
     git(["worktree", "unlock", wt], root, check=False)
     r = git(["worktree", "remove", "--force", wt], root, check=False)
     if r.returncode != 0 and os.path.isdir(wt):
@@ -1158,12 +1308,23 @@ def next_lines(root, cfg, skip=None):
     with State(root, write=False) as st:
         ts = sorted((t for t in st.tasks.values() if t["id"] != skip), key=lambda t: t["id"])
         integrating = [t for t in ts if t["status"] == "INTEGRATING"]
-        lines = []
+        paused, confirm = st.data.get("paused"), cfg["integration"] == "confirm"
+        lines = [f"PAUSED ({paused['reason']}, since {paused['since']}): spawn nothing; run `dispatcher "
+                 "unpause` once the user says the limits have reset"] if paused else []
         for t in ts:
             s = t["status"]
             if s == "QUEUED":
+                gone = [x for x in t.get("depends_on", []) if st.tasks.get(x, {}).get("status") == "CANCELLED"]
                 why = blockers(st, cfg, t)
-                lines.append(f"START {t['id']}" if not why else f"wait  {t['id']}: {'; '.join(why)}")
+                if gone:
+                    lines.append(f"ASK-USER {t['id']}: depends on {', '.join(gone)}, which was cancelled; drop "
+                                 f"the dependency (`dispatcher set {t['id']} depends=`) or cancel this task?")
+                elif why or paused:
+                    lines.append(f"wait  {t['id']}: {'; '.join(why) or 'paused'}")
+                else:
+                    lines.append(f"START {t['id']}")
+            elif paused and s in ("BLOCKED", "REVIEW", "NEEDS_FIX", "INTERRUPTED"):
+                continue  # every action here spawns or resumes an agent
             elif s == "BLOCKED" and t.get("waiting_for"):
                 h = holders(st, t["waiting_for"], exclude=t["id"])
                 if len(h) < capacity(cfg, t["waiting_for"]):
@@ -1171,11 +1332,13 @@ def next_lines(root, cfg, skip=None):
             elif s == "REVIEW" and not t.get("reviewer"):
                 lines.append(f"REVIEW {t['id']} (spawn reviewer)")
                 lines += reviewer_spawn(root, cfg, t)
-            elif s == "READY" and not integrating:
+            elif s == "READY" and not integrating and (t.get("approved") or not confirm):
                 lines.append(f"INTEGRATE {t['id']}")
                 integrating = [t]  # only one at a time
             elif s in ("NEEDS_FIX", "INTERRUPTED") and not t.get("agent"):
                 lines.append(f"RESUME {t['id']} ({s}): run `dispatcher respawn {t['id']}` and spawn from its output")
+        if confirm:
+            lines += approval_lines(root, st)
         n, nag_at = st.data.get("merged_since_mark", 0), st.data.get("compact_nag_at", 0)
         idle = (not any(t["status"] in ACTIVE for t in st.tasks.values())
                 and all(l.startswith("wait") for l in lines))
@@ -1185,6 +1348,51 @@ def next_lines(root, cfg, skip=None):
             st.data["compact_nag_at"] = n
         lines.append(f"SUGGEST-COMPACT ({n} tasks merged since the last compact/start; board idle)")
     lines += mail_notices(root)
+    return lines
+
+
+def approval_lines(root, st):
+    """`integration: confirm`: READY tasks the user hasn't approved, one APPROVE line per group.
+    A group is tasks sharing a backlog entry or main area; it waits while a task of the same
+    backlog entry is still being worked on, so a feature is approved once, as a whole."""
+    ready = sorted((t for t in st.tasks.values() if t["status"] == "READY" and not t.get("approved")),
+                   key=lambda t: t["id"])
+    parent = {t["id"]: t["id"] for t in ready}
+
+    def find(x):
+        while parent[x] != x:
+            x = parent[x]
+        return x
+    first = {}
+    for t in ready:
+        keys = ([("backlog", t["backlog_item"])] if t.get("backlog_item") else []) + \
+               ([("area", t["areas"][0])] if t.get("areas") else [])
+        for k in keys:
+            if k in first:
+                parent[find(t["id"])] = find(first[k])
+            else:
+                first[k] = t["id"]
+    groups = {}
+    for t in ready:
+        groups.setdefault(find(t["id"]), []).append(t)
+    lines = []
+    for g in groups.values():
+        ids = ",".join(t["id"] for t in g)
+        items = sorted({t["backlog_item"] for t in g if t.get("backlog_item")})
+        busy = [f"{x['id']} ({x['status']})" for x in sorted(st.tasks.values(), key=lambda x: x["id"])
+                if x.get("backlog_item") in items and x["status"] in ("RUNNING", "REVIEW", "NEEDS_FIX", "INTERRUPTED")]
+        if busy:
+            lines.append(f"wait  {ids}: approval waits for {', '.join(busy)} (same backlog entry)")
+            continue
+        n = [0, 0, 0]
+        for t in g:
+            out = git(["diff", "--shortstat", f"{t['target']}...{t['branch']}"], root, check=False).stdout
+            for i, word in enumerate(("file", "insertion", "deletion")):
+                m = re.search(rf"(\d+) {word}", out)
+                n[i] += int(m.group(1)) if m else 0
+        tag = f" [{','.join(items)}]" if items else ""
+        titles = "; ".join((t.get("title") or t["desc"].splitlines()[0])[:70] for t in g)
+        lines.append(f"APPROVE {ids}{tag}: {titles} (+{n[1]} -{n[2]}, {n[0]} files)")
     return lines
 
 
@@ -1213,6 +1421,9 @@ def cmd_status(a, root):
         target = f"? ({e})"
     if not is_enabled(root):
         print("mode: OFF (dispatcher disabled in this checkout; `dispatcher enable` turns it back on)")
+    paused = st.data.get("paused")
+    if paused:
+        print(f"mode: PAUSED ({paused['reason']}, since {paused['since']}; `dispatcher unpause` resumes spawning)")
     print(f"checkout: {root} (branch {current_branch(root)}; tasks merge into {target})")
     others = other_dispatchers(root)
     if others:
@@ -1225,6 +1436,9 @@ def cmd_status(a, root):
     peers = read_shared(root, "peers.json", {})
     if peers:
         print("peers: " + ", ".join(f"{b} -> {v['agent']}" for b, v in sorted(peers.items())))
+    if os.path.exists(os.path.join(root, NOTES_FILE)):
+        with open(os.path.join(root, NOTES_FILE), encoding="utf-8") as f:
+            print(f"notes: {NOTES_FILE.replace(os.sep, '/')} ({len(f.read())} chars; loaded at session start)")
     mine = open_mail(root)
     if mine:
         print(f"mail: {len(mine)} open to you ({', '.join(m['id'] for m in mine)}); `dispatcher msg list`")
@@ -1234,7 +1448,9 @@ def cmd_status(a, root):
     for t in active:
         extra = f" waiting_for={t['waiting_for']}" if t.get("waiting_for") else ""
         last = t["notes"][-1].split(" ", 1)[1] if t.get("notes") else ""
-        print(f"{t['id']} {t['status']:<11} [{','.join(t['claims']) or '-'}]{extra} {t['desc'][:70]}")
+        label = t["status"] + (" (awaiting approval)" if t["status"] == "READY" and cfg["integration"] == "confirm"
+                               and not t.get("approved") else "")
+        print(f"{t['id']} {label:<11} [{','.join(t['claims']) or '-'}]{extra} {t['desc'][:70]}")
         if last:
             print(f"      last: {last[:110]}")
     held = {r: holders(st, r) for r in cfg["exclusive_resources"]}
@@ -1251,18 +1467,76 @@ def cmd_cleanup(a, root):
                 continue
             wt = t.get("worktree")
             if wt and os.path.isdir(wt):
-                ok, err = remove_worktree(root, wt)
+                ok, err = remove_worktree(root, wt, force=a.force)
                 print(f"{t['id']}: remove worktree {'ok' if ok else 'FAILED ' + err}")
                 if ok:
                     t["worktree"] = None
             elif wt:
                 t["worktree"] = None
             for b in (t["branch"], t.get("orig_branch")):
-                if b and branch_exists(root, b) and (t["status"] == "CANCELLED" or merged(root, b, t["target"])):
+                if not b or not branch_exists(root, b):
+                    continue
+                if merged(root, b, t["target"]) or (t["status"] == "CANCELLED" and a.force):
                     git(["branch", "-D", b], root, check=False)
+                elif t["status"] == "CANCELLED":
+                    print(f"{t['id']}: kept {b} (unmerged work of a cancelled task; `cleanup --force` deletes it)")
             remove_brief(root, t["id"])
     git(["worktree", "prune"], root, check=False)
     print("cleanup done")
+
+
+def cmd_pause(a, root):
+    """Stop all spawning (e.g. the account hit a usage limit) until `unpause`. Integration, which
+    runs no model, goes on. `--interrupt`: tasks whose agents died; no failed round is counted."""
+    ids = [x.strip().upper() for x in (a.interrupt or "").split(",") if x.strip()]
+    with State(root) as st:
+        st.data["paused"] = {"reason": a.reason, "since": now()}
+        for tid in ids:
+            t = st.get(tid)
+            if t["status"] == "RUNNING":
+                set_status(t, "INTERRUPTED", f"agent stopped ({a.reason})")
+                t["agent"] = None
+            elif t["status"] == "REVIEW":
+                t["reviewer"] = None
+                note(t, f"reviewer stopped ({a.reason}); needs a new review")
+            else:
+                print(f"note: {tid} is {t['status']}; left as is")
+    print(f"PAUSED ({a.reason}): no agents are spawned until `dispatcher unpause`"
+          + (f"; interrupted {', '.join(ids)}" if ids else ""))
+
+
+def cmd_unpause(a, root):
+    with State(root) as st:
+        was = st.data.pop("paused", None)
+    print("unpaused" if was else "not paused")
+    print_next(root)
+
+
+def cmd_approve(a, root):
+    """The user approved merging these READY tasks (`integration: confirm`)."""
+    with State(root) as st:
+        for tid in a.ids:
+            t = st.get(tid)
+            if t["status"] != "READY":
+                raise SystemExit(f"error: {t['id']} is {t['status']}, expected READY")
+            t["approved"] = True
+            note(t, "approved by the user")
+    print(f"approved {', '.join(x.upper() for x in a.ids)}")
+    print_next(root)
+
+
+def cmd_reject(a, root):
+    """The user wants changes before merging a READY task: back to its worker."""
+    cfg = load_config(root)
+    with State(root) as st:
+        t = st.get(a.id)
+        if t["status"] != "READY":
+            raise SystemExit(f"error: {t['id']} is {t['status']}, expected READY")
+        note(t, "FIX: " + a.changes)
+        set_status(t, "NEEDS_FIX", "the user asked for changes before merging")
+        out = after_failure(cfg, t, a.changes, count=False, paused=bool(st.data.get("paused")))
+    print("\n".join(out))
+    print_next(root, t["id"], out)
 
 
 def cmd_dispatch(a, root):
@@ -1604,6 +1878,8 @@ def main():
         p.add_argument("--title", help="short title for history/commits (default: first line of desc)")
         p.add_argument("--backlog", help="backlog entry this task implements, e.g. B007 (removed at merge)")
         p.add_argument("--hard", action="store_true", help="use the `hard` model for its worker and reviewer")
+        p.add_argument("--tdd", action="store_true", help="test-first even if the type doesn't default to it")
+        p.add_argument("--no-tdd", action="store_true", help="no test-first even for a fix")
     for name in ("start", "brief", "rebase", "check-diff", "salvage", "integrate", "respawn"):
         sp.add_parser(name).add_argument("id")
     p = sp.add_parser("worker-done", help="a worker reported DONE: record, rebase, move on")
@@ -1636,7 +1912,15 @@ def main():
                                                     choices=["startup", "resume", "manual"])
     sp.add_parser("next")
     p = sp.add_parser("status"); p.add_argument("--json", action="store_true"); p.add_argument("--all", action="store_true")
-    sp.add_parser("cleanup")
+    p = sp.add_parser("cleanup"); p.add_argument("--force", action="store_true",
+                                                 help="also remove dirty worktrees and unmerged cancelled branches")
+    p = sp.add_parser("pause", help="stop spawning agents (e.g. a usage limit was hit)")
+    p.add_argument("--reason", default="manual"); p.add_argument("--interrupt", help="tasks whose agents died, e.g. T004,T007")
+    sp.add_parser("unpause", help="resume spawning after `pause`")
+    p = sp.add_parser("approve", help="the user approved merging these READY tasks")
+    p.add_argument("ids", nargs="+")
+    p = sp.add_parser("reject", help="the user wants changes before merging a READY task")
+    p.add_argument("id"); p.add_argument("changes")
     sp.add_parser("lint")
     p = sp.add_parser("selftest"); p.add_argument("--quick", action="store_true", help="worker_check only")
     p = sp.add_parser("usage", help="token usage per task/role/model from Claude Code transcripts")

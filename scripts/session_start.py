@@ -53,13 +53,14 @@ def main():
         pass
     board += run("status") + "\nnext:\n" + run("next")
     recap = run("recap")
+    notes = d.project_notes(top)
 
     with open(os.path.join(plugin_root, "protocol.md"), encoding="utf-8") as f:
         protocol = f.read()
     cli_path = os.path.join(here, "dispatcher.py").replace("\\", "/")
     protocol = protocol.replace("{{CLI}}", f'python "{cli_path}"')
     print(json.dumps({"hookSpecificOutput": {"hookEventName": "SessionStart",
-                                             "additionalContext": fit(protocol, board, recap, hints, source)}}))
+                                             "additionalContext": fit(protocol, board, recap, hints, source, notes)}}))
 
 
 # Claude Code replaces hook context over 10,000 chars with a 2KB preview plus a file path, which
@@ -67,7 +68,11 @@ def main():
 BUDGET = 9500
 
 
-def fit(protocol, board, recap, hints, source):
+def fit(protocol, board, recap, hints, source, notes=""):
+    if notes:  # before the board, so trimming never reaches it; capped by project_notes
+        protocol += ("\n\n## Project dispatcher notes (.claude/dispatcher.md; for how the dispatcher works "
+                     "here they take precedence over CLAUDE.md)\n" + notes)
+
     def build(recap_lines, board_text, note=""):
         ctx = protocol + f"\n\n## Current task board (session {source})\n```\n{board_text}\n```\n"
         if hints:

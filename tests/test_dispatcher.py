@@ -314,7 +314,8 @@ class SessionStart(Base):
         self.assertIn("## Rules", ctx)  # the whole protocol survived
 
     def test_protocol_core_is_small_and_topics_exist(self):
-        self.assertLess(os.path.getsize(os.path.join(PLUGIN, "protocol.md")), 7000)
+        with open(os.path.join(PLUGIN, "protocol.md"), "rb") as f:  # LF size; a CRLF checkout adds a byte per line
+            self.assertLess(len(f.read().replace(b"\r\n", b"\n")), 7000)
         for topic in ("knowledge", "mail", "recovery"):
             self.assertIn("#", self.cli("protocol", topic))
         self.assertIn("topics:", self.cli("protocol", "nope", code=1))
@@ -500,3 +501,214 @@ class Peers(TwoCheckouts):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+def new_id(out):
+    import re
+    return re.search(r"\b(T\d{3})\b", out).group(1)
+
+
+class Depends(Base):
+    def test_unknown_self_cancelled_and_cycle(self):
+        self.assertIn("no such task", self.cli("new", "x", "--depends", "T009", code=1))
+        self.cli("new", "a")
+        self.cli("new", "b", "--depends", "t001")
+        self.assertIn("cycle", self.cli("set", "T001", "depends=T002", code=1))
+        self.assertIn("itself", self.cli("set", "T001", "depends=T001", code=1))
+        self.cli("set", "T001", "status=CANCELLED")
+        self.assertIn("ASK-USER T002: depends on T001, which was cancelled", self.cli("next"))
+        self.assertIn("was cancelled", self.cli("new", "c", "--depends", "T001", code=1))
+        self.cli("set", "T002", "depends=")
+        self.assertIn("START T002", self.cli("next"))
+
+
+class Cleanup(Base):
+    def test_keeps_dirty_worktree_and_unmerged_cancelled_branch(self):
+        self.cli("dispatch", "x")
+        wt = self.fake_worker("T001", {"x.txt": "x\n"})
+        self.cli("set", "T001", f"worktree={wt}", "status=CANCELLED")
+        write(os.path.join(wt, "y.txt"), "dirty\n")
+        out = self.cli("cleanup")
+        self.assertIn("FAILED has 1 uncommitted change(s)", out)
+        self.assertIn("kept dispatch/T001", out)
+        self.assertTrue(os.path.isdir(wt))
+        self.cli("cleanup", "--force")
+        self.assertFalse(os.path.isdir(wt))
+        self.assertEqual(git(self.root, "branch", "--list", "dispatch/T001"), "")
+
+
+class Pause(Base):
+    def test_pause_interrupts_and_holds_spawns_until_unpause(self):
+        self.cli("dispatch", "x")
+        self.cli("new", "y")
+        self.assertIn("PAUSED (quota)", self.cli("pause", "--reason", "quota", "--interrupt", "T001"))
+        t = self.board()["tasks"]["T001"]
+        self.assertEqual((t["status"], t["fail_rounds"], t["agent"]), ("INTERRUPTED", 0, None))
+        out = self.cli("next")
+        self.assertIn("PAUSED (quota", out)
+        self.assertNotIn("START", out)
+        self.assertNotIn("RESUME", out)
+        self.assertIn("WAIT T002: dispatcher paused", self.cli("start", "T002"))
+        self.assertIn("dispatcher paused", self.cli("respawn", "T001", code=1))
+        self.assertIn("mode: PAUSED (quota", self.cli("status"))
+        out = self.cli("unpause")
+        self.assertIn("START T002", out)
+        self.assertIn("RESUME T001 (INTERRUPTED)", out)
+
+    def test_review_spawns_after_unpause(self):
+        self.cli("dispatch", "x")
+        wt = self.fake_worker("T001", {"x.txt": "x\n"})
+        self.cli("pause")
+        out = self.cli("worker-done", "T001", "--agent", "a1", "--worktree", wt)
+        self.assertIn("T001 REVIEW", out)
+        self.assertNotIn("SPAWN reviewer", out)
+        self.assertIn("SPAWN reviewer T001", self.cli("unpause"))
+
+
+class Approval(Base):
+    CONFIG = {"integration": "confirm"}
+
+    def ready(self, desc, files, *args):
+        tid = new_id(self.cli("dispatch", desc, "--no-qc", *args))
+        wt = self.fake_worker(tid, files)
+        self.assertIn(f"{tid} READY", self.cli("worker-done", tid, "--agent", f"a-{tid}", "--worktree", wt))
+        return tid
+
+    def test_group_by_area_approve_then_integrate(self):
+        self.ready("a", {"a.txt": "a\n"}, "--areas", "core")
+        self.ready("b", {"b.txt": "b\n"}, "--areas", "core")
+        out = self.cli("next")
+        self.assertIn("APPROVE T001,T002: a; b (+2 -0, 2 files)", out)
+        self.assertNotIn("INTEGRATE", out)
+        self.assertIn("waiting for the user's approval", self.cli("integrate", "T001", code=2))
+        self.assertIn("READY (awaiting approval)", self.cli("status"))
+        self.assertIn("INTEGRATE T001", self.cli("approve", "T001", "T002"))
+        self.assertIn("DONE T001", self.cli("integrate", "T001"))
+        self.assertIn("DONE T002", self.cli("integrate", "T002"))
+
+    def test_same_backlog_entry_waits_for_its_siblings(self):
+        self.ready("a", {"a.txt": "a\n"}, "--backlog", "B001")
+        self.cli("dispatch", "b", "--backlog", "B001")
+        out = self.cli("next")
+        self.assertIn("wait  T001: approval waits for T002 (RUNNING) (same backlog entry)", out)
+        self.assertNotIn("APPROVE", out)
+
+    def test_reject_sends_it_back_and_clears_approval(self):
+        self.ready("a", {"a.txt": "a\n"})
+        self.cli("approve", "T001")
+        self.assertIn("RESUME-WORKER a-T001 T001: rename it", self.cli("reject", "T001", "rename it"))
+        t = self.board()["tasks"]["T001"]
+        self.assertEqual((t["status"], t["approved"]), ("RUNNING", False))
+
+
+class TestFirst(Base):
+    CONFIG = {"tdd": {"test_paths": ["tests/**"]}}
+
+    def setUp(self):
+        super().setUp()
+        # A test file names the file the change must create; it passes once that file exists.
+        write(os.path.join(self.root, "check.py"),
+              "import os, sys\nsys.exit(0 if all(os.path.exists(open(f).read().strip()) for f in sys.argv[1:]) else 1)\n")
+        git(self.root, "add", "check.py")
+        git(self.root, "commit", "-qm", "check")
+        self.set_config(commands={"test_files": {"cwd": ".", "run": f'"{sys.executable}" check.py {{files}}'}})
+
+    def worker(self, tid, *commits):
+        self.agents += 1
+        wt = os.path.join(self.root, ".claude", "worktrees", f"agent-{tid}-{self.agents}")
+        t = self.board()["tasks"][tid]
+        git(self.root, "worktree", "add", "-q", wt, "-b", f"worktree-agent-{tid}-{self.agents}")
+        git(wt, "checkout", "-qB", t["branch"], t["base_commit"])
+        for i, files in enumerate(commits):
+            for name, text in files.items():
+                write(os.path.join(wt, name), text)
+            git(wt, "add", "-A")
+            git(wt, "commit", "-qm", f"step {i}")
+        self.cli("worker-done", tid, "--agent", "a1", "--worktree", wt)
+        return wt
+
+    def test_fixes_default_on_others_opt_in(self):
+        self.assertIn("tdd=yes", self.cli("new", "x", "--type", "fix"))
+        self.assertNotIn("tdd=yes", self.cli("new", "x"))
+        self.assertIn("tdd=yes", self.cli("new", "x", "--tdd"))
+        self.assertNotIn("tdd=yes", self.cli("new", "x", "--type", "fix", "--no-tdd"))
+        self.cli("start", "T001")
+        brief = self.cli("brief", "T001")
+        self.assertIn("## Test first", brief)
+        self.assertIn("check.py {files}", brief)
+        self.assertNotIn("## Test first", self.cli("brief", "T002"))
+
+    def test_red_then_green_merges(self):
+        self.cli("dispatch", "fix it", "--type", "fix", "--no-qc")
+        self.worker("T001", {"tests/t.txt": "impl.txt\n"}, {"impl.txt": "done\n"})
+        self.assertIn("DONE T001", self.cli("integrate", "T001"))
+
+    def test_mixed_first_commit_or_passing_tests_go_back(self):
+        self.cli("dispatch", "fix a", "--type", "fix", "--no-qc")
+        self.worker("T001", {"tests/t.txt": "impl.txt\n", "impl.txt": "x\n"}, {"other.txt": "y\n"})
+        self.assertIn("must contain only the new failing tests", self.cli("integrate", "T001", code=1))
+        self.cli("dispatch", "fix b", "--type", "fix", "--no-qc")
+        wt = self.worker("T002", {"tests/u.txt": "f.txt\n"}, {"g.txt": "g\n"})
+        self.assertIn("already pass without the change", self.cli("integrate", "T002", code=1))
+        self.assertEqual(git(wt, "rev-parse", "--abbrev-ref", "HEAD"), "dispatch/T002")
+
+    def test_without_test_command_only_the_shape_is_checked(self):
+        self.set_config(commands={})
+        self.cli("dispatch", "fix it", "--type", "fix", "--no-qc")
+        self.worker("T001", {"tests/t.txt": "f.txt\n"}, {"g.txt": "g\n"})
+        out = self.cli("integrate", "T001")
+        self.assertIn("run check skipped", out)
+        self.assertIn("DONE T001", out)
+
+    def test_tdd_flag_needs_config(self):
+        self.set_config(tdd=None)
+        self.assertIn("tdd is not configured", self.cli("new", "x", "--tdd", code=1))
+
+
+class Notes(Base):
+    def test_session_gets_all_notes_workers_get_their_section(self):
+        write(os.path.join(self.root, ".claude", "dispatcher.md"),
+              "Orchestrator rule ZETA.\n\n## Workers\nWorker rule OMEGA.\n")
+        ctx = self.hook(self.root)
+        self.assertIn("## Project dispatcher notes", ctx)
+        self.assertIn("ZETA", ctx)
+        self.assertLessEqual(len(ctx), 9500)
+        self.cli("dispatch", "x")
+        brief = self.cli("brief", "T001")
+        self.assertIn("Worker rule OMEGA.", brief)
+        self.assertNotIn("ZETA", brief)
+        self.assertIn("notes: .claude/dispatcher.md", self.cli("status"))
+
+    def test_long_notes_are_capped(self):
+        write(os.path.join(self.root, ".claude", "dispatcher.md"), "word " * 2000)
+        ctx = self.hook(self.root)
+        self.assertIn("[truncated: read .claude/dispatcher.md]", ctx)
+        self.assertLessEqual(len(ctx), 9500)
+
+
+class Recall(Base):
+    def test_related_past_work_in_brief(self):
+        recs = [{"task": "T101", "title": "cache user sessions in redis", "type": ["feature"], "areas": ["core"],
+                 "mergedAt": "2026-10-01T10:00:00"},
+                {"task": "T102", "title": "fix login page colors", "type": ["fix"], "areas": ["ui"],
+                 "mergedAt": "2026-10-02T10:00:00"}]
+        write(os.path.join(self.root, ".claude", "history.jsonl"), "".join(json.dumps(r) + "\n" for r in recs))
+        tid = new_id(self.cli("dispatch", "speed up the user sessions lookup", "--areas", "api"))
+        brief = self.cli("brief", tid)
+        self.assertIn("## Related past work", brief)
+        self.assertIn("- T101 2026-10-01 feat(core): cache user sessions in redis", brief)
+        self.assertNotIn("login page", brief)
+
+    def test_no_history_no_section(self):
+        self.cli("dispatch", "x")
+        self.assertNotIn("Related past work", self.cli("brief", "T001"))
+
+
+class Agents(unittest.TestCase):
+    def test_worker_has_a_tool_allowlist_without_agent(self):
+        with open(os.path.join(PLUGIN, "agents", "worker.md"), encoding="utf-8") as f:
+            head = f.read().split("---")[1]
+        tools = [l for l in head.splitlines() if l.startswith("tools:")]
+        self.assertEqual(len(tools), 1)
+        self.assertIn("Edit", tools[0])
+        self.assertNotIn("Agent", tools[0])

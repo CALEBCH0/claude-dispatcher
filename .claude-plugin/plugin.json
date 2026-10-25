@@ -1,6 +1,6 @@
 {
   "name": "dispatcher",
-  "version": "0.12.0",
+  "version": "0.13.0",
   "description": "Keeps the main session free as a dispatcher: background workers in isolated worktrees, exclusive-resource locks, fresh-context review, and a serialized scripted integrator.",
   "author": {
     "name": "CALEBCH0"

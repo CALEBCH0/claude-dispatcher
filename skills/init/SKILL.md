@@ -35,9 +35,14 @@ output alone does not mean "ignored".
    main session to implement directly, to delegate to specific subagents (check that any named
    agents exist in `.claude/agents/` or a plugin), to commit/push/merge on its own, or a workflow
    section describing a different orchestration scheme. Also note obviously stale facts you
-   happen to confirm (e.g. a DB version that disagrees with the code). Don't edit CLAUDE.md
-   during init; list the conflicts and offer a `--type docs` task to fix them once dispatcher
-   mode is on (the orchestrator will see both sets of instructions until then).
+   happen to confirm (e.g. a DB version that disagrees with the code). Never edit CLAUDE.md.
+   Resolve each conflict with an override line in `.claude/dispatcher.md` (the project's
+   dispatcher notes; loaded at every session start after the protocol, capped at 1500 chars, and
+   taking precedence over CLAUDE.md for how the dispatcher works), e.g. "Ignore CLAUDE.md's 'commit
+   after each change': the integrator commits." Lines for workers go under a `## Workers` heading;
+   only that section reaches their briefs. Propose the file's content with the rest in step 5. In
+   update mode, offer to move dispatcher-specific rules found in CLAUDE.md there (as a
+   `--type docs` task for the CLAUDE.md side). Stale facts: offer a `--type docs` task.
 
    **Nested CLAUDE.md files:** Claude Code loads a subfolder's `CLAUDE.md` only when working in
    that folder, while the root file is loaded by every session and every dispatcher agent
@@ -85,6 +90,16 @@ output alone does not mean "ignored".
      on haiku, `hard` = opus for `--hard` and escalated tasks; `null` = inherit the session's
      model). Mention it in one line; in update mode, note that a config without `models` now gets
      these defaults (workers no longer inherit the session model) and offer `null` to keep that.
+   - `integration`: `"confirm"` (template: reviewed tasks wait as READY until the user approves them,
+     asked once per feature group) or `"auto"` (merge as soon as checks pass; the default when the
+     key is missing). Ask which they want in one line.
+   - `tdd` + `commands.test_files`: test-first. `tdd.types` (template `["fix"]`) default to it,
+     other tasks opt in with `--tdd` / `/dispatcher:tdd`. `tdd.test_paths`: where this repo's tests
+     live (adapt the template's patterns). `test_files.run`: a command running ONLY the given test
+     files, `{files}` = space-separated quoted paths relative to its `cwd` (e.g.
+     `python -m pytest {files} -q`, `npx vitest run {files}`). Without it the integrator still
+     checks the first commit is tests-only but can't check that they failed. Leave `tdd` out if the
+     repo has no automated tests; update mode: propose it if missing.
    - `areas`: the allowed commit scopes, derived from the repo's subsystems/folders (e.g.
      `tracker, blocker, ml, build, ci, docs`); 5-12 short lowercase names. Tasks' `--areas`
      are validated against it, keeping `git log` scannable. Update mode: propose it if missing.
@@ -129,7 +144,7 @@ output alone does not mean "ignored".
      only ignored files are copied (tracked files are already in every worktree).
 
 4. **Gitignore:** ensure `.claude/runtime/`, `.claude/worktrees/` and `.claude/dispatcher.local.json` are ignored. Then check
-   whether `.claude/dispatcher.json` itself is ignored (`git check-ignore -q`; `-v` shows which
+   whether `.claude/dispatcher.json` (and `.claude/dispatcher.md`, if proposed) itself is ignored (`git check-ignore -q`; `-v` shows which
    rule). If it is, tell the user which rule ignores it and offer the minimal change to commit
    it. A directory rule like `.claude/` must become `.claude/*` (git can't re-include a file
    inside an excluded directory), and `!` re-include lines must come after any later rule that

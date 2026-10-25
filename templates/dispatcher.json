@@ -3,6 +3,11 @@
   "max_workers": 4,
   "merge_style": "squash",
   "compact_after": 10,
+  "integration": "confirm",
+  "tdd": {
+    "types": ["fix"],
+    "test_paths": ["tests/**", "test/**", "**/test_*.*", "**/*_test.*", "**/*.test.*", "**/*.spec.*"]
+  },
   "models": {
     "worker": "sonnet",
     "worker_by_type": { "idea": "haiku", "backlog": "haiku" },
@@ -15,6 +20,7 @@
     "worker_check": [
       { "cwd": ".", "run": "<fast compile/typecheck>", "run_windows": "<windows form, optional>" }
     ],
+    "test_files": { "cwd": ".", "run": "<run only these test files: {files}>" },
     "integration_check": [
       { "cwd": ".", "run": "<full build + unit tests>", "timeout": 1800 }
     ]
