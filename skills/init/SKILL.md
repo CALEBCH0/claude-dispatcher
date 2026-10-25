@@ -19,7 +19,11 @@ output alone does not mean "ignored".
    Also ask any step-3 settings question not yet answered (e.g. commit attribution when
    `.claude/settings.json` has no `attribution` key), and run the nested-CLAUDE.md check from
    step 1 (new nested files missing from `design_docs`/resources; split suggestion if the root
-   file has grown). Then skip to step 5 (re-check) and step 6.
+   file has grown), and the CLAUDE.md conflicts check from step 1: offer to move dispatcher
+   rules found in CLAUDE.md (workflow, delegation, commit/merge rules) into `.claude/dispatcher.md`,
+   writing that file during init and removing them from CLAUDE.md through a `--type docs` task
+   once confirmed. No pointer line is added to CLAUDE.md: the session-start hook loads the file
+   in dispatcher sessions only. Then skip to step 5 (re-check) and step 6.
 
 1. **Inspect the repo.** Find this checkout's root (`git rev-parse --show-toplevel`; it may be a
    worktree for another branch, which gets its own dispatcher), current branch, whether the tree
