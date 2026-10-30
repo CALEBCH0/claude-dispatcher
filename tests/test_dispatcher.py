@@ -450,6 +450,13 @@ class Environment(Base):
         write(os.path.join(self.root, ".venv", "pyvenv.cfg"), "home = x\n")
         self.assertNotIn("No virtualenv", self.hook(self.root))
 
+    def test_venv_hint_with_single_test_files_command(self):
+        # test_files is one command, not a list (the template's shape); session start must not crash
+        os.makedirs(os.path.join(self.root, "api"))
+        write(os.path.join(self.root, "api", "requirements.txt"), "requests\n")
+        self.set_config(commands={"test_files": {"cwd": "api", "run": "pytest {files}"}})
+        self.assertIn("No virtualenv in", self.hook(self.root))
+
 
 class Mail(TwoCheckouts):
     def test_send_read_once_reply_once(self):

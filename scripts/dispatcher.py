@@ -926,7 +926,8 @@ PY_MARKERS = re.compile(r"^(pyproject\.toml|setup\.py|requirements.*\.txt)$")
 def venv_hints(root, cfg):
     """One line per folder (root + every configured command's cwd) that has Python dependency
     files but no virtualenv. The orchestrator asks the user; nothing is created automatically."""
-    dirs = {"."} | {c.get("cwd", ".") for cs in cfg["commands"].values() for c in cs}
+    dirs = {"."} | {c.get("cwd", ".") for cs in cfg["commands"].values()
+                    for c in (cs if isinstance(cs, list) else [cs])}
     out = []
     for rel in sorted(dirs):
         d = os.path.normpath(os.path.join(root, rel))
