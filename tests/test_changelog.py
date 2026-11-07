@@ -1,9 +1,11 @@
 """Changelog fragments (tags, severity, Why), folding, releases and `recap --why`.
 Unit tests for scripts/changelog.py plus end-to-end runs through the CLI."""
 import datetime
-import json
 import os
+import subprocess
 import sys
+import tempfile
+import time
 import unittest
 
 import test_dispatcher as td
@@ -79,6 +81,37 @@ class Fold(unittest.TestCase):
     def test_area_equal_to_tag_is_not_repeated(self):
         entries, _ = cl.parse_fragment("Changed [perf]: faster")
         self.assertIn("- `perf` faster", cl.fold_changelog("", entries, "T1", areas=["perf"], date="d"))
+
+
+class Robustness(unittest.TestCase):
+    def test_bracketed_unreleased_heading(self):
+        old = "# Changelog\n\n## [Unreleased]\n\n### Fixed\n- a (T1)\n\n## [0.1.0] - 2026-01-01\n- x\n"
+        entries, _ = cl.parse_fragment("Added: b")
+        out = cl.fold_changelog(old, entries, "T2", date="d")
+        self.assertEqual(out.count("Unreleased"), 1)
+        self.assertIn("## [Unreleased]\n\n### Added\n- b (T2, d)\n", out)
+        self.assertEqual(cl.unreleased_body(out)[0], "### Added")
+        self.assertIn("## [Unreleased]\n\n## [0.2.0] - 2026-11-06\n", cl.cut_release(out, "0.2.0", "2026-11-06"))
+
+    def test_text_starting_with_a_tag_name_is_rejected(self):
+        self.assertIn("reads as a tag", " ".join(cl.parse_fragment("Fixed: `major` field renamed")[1]))
+        self.assertEqual(cl.parse_fragment("Fixed: `major_version` field renamed")[1], [])
+
+    def test_line_endings_are_kept(self):
+        d = tempfile.mkdtemp()
+        self.addCleanup(td.rmtree, d)
+        p = os.path.join(d, "c.md")
+        with open(p, "wb") as f:
+            f.write(b"# Changelog\r\n\r\n## Unreleased\r\n")
+        text, eol = cl.read_text(p)
+        self.assertEqual((eol, "\r" in text), ("\r\n", False))
+        cl.write_text(p, text + "- more\n", eol)
+        with open(p, "rb") as f:
+            raw = f.read()
+        self.assertEqual(raw.count(b"\r\n"), raw.count(b"\n"))
+        cl.write_text(p, "a\n", "\n")
+        self.assertEqual(cl.read_text(p), ("a\n", "\n"))
+        self.assertEqual(cl.read_text(os.path.join(d, "none.md")), ("", "\n"))
 
 
 LOG = ("# Changelog\n\n## Unreleased\n\n{unreleased}\n"
@@ -157,6 +190,17 @@ class Integrate(Base):
         self.assertIn("NEEDS_FIX T001", out)
         self.assertIn("Why", out)
 
+    def test_crlf_changelog_stays_crlf(self):
+        with open(os.path.join(self.root, "CHANGELOG.md"), "wb") as f:
+            f.write(b"# Changelog\r\n\r\n## Unreleased\r\n\r\n### Fixed\r\n- old (T0)\r\n")
+        git(self.root, "add", "-A")
+        git(self.root, "commit", "-qm", "crlf")
+        self.assertIn("DONE T001", self.merge("Fixed: new fix\n"))
+        raw = subprocess.run(["git", "show", "main:CHANGELOG.md"], cwd=self.root, env=td.ENV,
+                             capture_output=True).stdout
+        self.assertIn(b"new fix", raw)
+        self.assertNotIn(b"\n", raw.replace(b"\r\n", b""))
+
     def test_brief_explains_tags_and_why(self):
         self.cli("dispatch", "fix x", "--type", "fix")
         brief = self.cli("brief", "T001")
@@ -206,11 +250,36 @@ class Release(Base):
         self.cli("set", "T001", "status=INTEGRATING")
         self.assertIn("integrating", self.cli("release", "--yes", code=1))
 
+    def test_reads_the_changelog_after_taking_the_board_lock(self):
+        lock = os.path.join(self.root, ".claude", "runtime", "tasks.lock")
+        os.makedirs(os.path.dirname(lock), exist_ok=True)
+        write(lock, "1")  # an integration holds the board
+        proc = subprocess.Popen([sys.executable, td.CLI, "release", "0.4.0", "--yes"], cwd=self.root, env=td.ENV,
+                                stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, encoding="utf-8")
+        time.sleep(1.5)
+        # ...and merges an entry before releasing the lock
+        write(os.path.join(self.root, "CHANGELOG.md"), LOG.format(
+            unreleased="### Added\n- `core` new thing (T009, 2026-11-01)\n- merged meanwhile (T010, 2026-11-02)\n"))
+        git(self.root, "commit", "-qam", "merge T010")
+        os.remove(lock)
+        out = proc.communicate(timeout=60)[0]
+        self.assertEqual(proc.returncode, 0, out)
+        release = git(self.root, "show", "HEAD:CHANGELOG.md").split("## [0.4.0]", 1)[1].split("## [0.3.1]")[0]
+        self.assertIn("merged meanwhile", release)
+
+    def test_failed_commit_restores_the_files(self):
+        write(os.path.join(self.root, ".git", "hooks", "pre-commit"), "#!/bin/sh\nexit 1\n")
+        self.assertIn("files restored", self.cli("release", "0.4.0", "--yes", code=1))
+        self.assertEqual(git(self.root, "status", "--porcelain"), "")
+        self.assertEqual(git(self.root, "tag", "--list"), "")
+
     def test_needs_versioning_config(self):
         self.set_config(versioning=None)
         self.assertIn("versioning is not configured", self.cli("release", code=1))
         self.set_config(versioning={"scheme": "romver"})
         self.assertIn("versioning.scheme", self.cli("status", code=1))
+        self.set_config(versioning=True)
+        self.assertIn("versioning must be an object", self.cli("status", code=1))
 
 
 class RecapWhy(Base):
