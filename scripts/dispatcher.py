@@ -805,7 +805,7 @@ def doc_policy(cfg, t):
     types = set(t.get("type") or ["feature"])
     design = ", ".join(doc.get("design_docs") or []) or "the design docs"
     adr = (f" and, only if it is a significant hard-to-reverse choice, an ADR in `{doc['adr_dir']}/` "
-           "(Context / Decision / Alternatives considered / Consequences; next free number)"
+           "(Status / Context / Decision / Alternatives considered / Consequences; next free number)"
            if doc.get("adr_dir") else "")
     required = []
     if "decision" in types:
@@ -849,6 +849,14 @@ def doc_policy(cfg, t):
             L.append("Folder-specific knowledge goes in the nearest nested CLAUDE.md of the folder you changed "
                      "(e.g. ml/CLAUDE.md for ml/ code), not the root CLAUDE.md; the root holds only "
                      "cross-cutting facts and never-do rules.")
+    if doc.get("adr_dir"):
+        L.append(f"ADRs in `{doc['adr_dir']}/` start with `Status: accepted` and are never rewritten after that: "
+                 "only the status line changes (typo fixes aside). A changed choice or main reason gets a new ADR "
+                 "that restates the whole decision on its own (a reader should never need the old one), adds "
+                 "`Supersedes: ADR-NNNN` under its status and a short 'What changed and why' section; set the old "
+                 "one's status to `Superseded by ADR-<new>`. A decision dropped with no replacement: status "
+                 "`Deprecated (<date>): <why>`, no new ADR. New details under the same choice go in the design docs, "
+                 "not an ADR. If the directory has an index (README.md), keep each ADR's row and status in sync.")
     L.append("If you create, move or rename a nested CLAUDE.md, keep its one-line pointer in the root CLAUDE.md "
              "(path + what it covers) in sync; agents that never open files in that folder rely on it. The root "
              "CLAUDE.md is usually an exclusive resource: report BLOCKED if you don't hold it.")

@@ -55,7 +55,7 @@ The history record's `docs` field comes from the final diff.
 |---|---|
 | code | what the system does |
 | design docs | how it works now |
-| ADR | why a major choice was made |
+| ADR | why a major choice was made (immutable; superseded or deprecated, never rewritten) |
 | CHANGELOG | what changed |
 | IDEAS | what might be worth exploring |
 | BACKLOG | what is decided but not yet scheduled |

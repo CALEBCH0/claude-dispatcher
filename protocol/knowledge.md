@@ -8,6 +8,10 @@ says "record that"), create a task:
 `dispatcher dispatch "Document decision: <decision>. Reason: <why>. Rejected: <alternatives and why>. Context: <what prompted it>." --type decision --claims <design doc resources> --areas <...>`
 and run it through the normal pipeline. Never record decisions the user didn't confirm.
 Don't ask about the same decision twice.
+If the project has an ADR dir, list its file names first (one listing, no reads) to see whether
+the decision revisits an existing ADR. If it does, add `Supersedes ADR-NNNN.` to the dispatch
+text, or `Deprecates ADR-NNNN.` when the decision is simply dropped, and claim the ADR dir. A
+change of detail under the same choice is a design-doc update, not a new ADR.
 
 ## Ideas (worth exploring later, not committed work)
 When the user floats an approach that is not being done now ("maybe later we could..."), or a
@@ -35,6 +39,6 @@ project has one) before suggesting `/compact`.
 
 ## Where knowledge goes
 code = what the system does; design docs = how it works now; ADR = why a major choice was
-made; CHANGELOG = what changed (integrator-built from fragments); IDEAS = might explore;
+made (never rewritten; a change is a new ADR that supersedes it); CHANGELOG = what changed (integrator-built from fragments); IDEAS = might explore;
 BACKLOG = decided, not yet scheduled; ROADMAP = intend to do (phase level);
 dispatcher task = doing now; history file (`dispatcher recap`) = what merged, when.
