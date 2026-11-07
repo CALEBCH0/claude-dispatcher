@@ -316,6 +316,8 @@ def load_config(root):
     doc.setdefault("docs_paths", ["**/README.md", "**/CLAUDE.md", "CHANGELOG.md", "docs/**",
                                   doc["fragments_dir"] + "/**"])
     ver = cfg.get("versioning")              # absent/null = no releases; `dispatcher release` cuts one
+    if ver is not None and not isinstance(ver, dict):
+        raise SystemExit(f"error: versioning must be an object like {{\"scheme\": \"semver\"}} or null, got {ver!r}")
     if ver is not None:
         ver.setdefault("scheme", "semver")
         ver.setdefault("files", [])          # files whose `version = "..."` line is bumped too
@@ -1629,23 +1631,11 @@ def cmd_recap(a, root):
 
 
 def _read(path):
-    if not os.path.exists(path):
-        return ""
-    with open(path, encoding="utf-8") as f:
-        return f.read()
+    return changelog.read_text(path)[0]
 
 
-def cmd_release(a, root):
-    """Cut a release: the Unreleased changelog entries go under `## [version] - date`, version files
-    are bumped, one `chore(release)` commit on the target branch, optionally a tag. Without --yes it
-    only prints the version and entries for the user to confirm."""
-    cfg = load_config(root)
-    ver, rel = cfg.get("versioning"), cfg["documentation"].get("changelog")
-    if not ver:
-        raise SystemExit('error: versioning is not configured (add `"versioning": {"scheme": "semver", '
-                         '"files": [...], "tag": true}` to .claude/dispatcher.json)')
-    if not rel:
-        raise SystemExit("error: releases need documentation.changelog")
+def _release_plan(root, ver, rel, arg, today):
+    """-> (changelog text, Unreleased lines, current version, new version, why)."""
     text = _read(os.path.join(root, rel))
     body = changelog.unreleased_body(text)
     if not body:
@@ -1655,8 +1645,6 @@ def cmd_release(a, root):
         current = changelog.bump_version(_read(os.path.join(root, f)), "0")[1]
         if current:
             break
-    today = now()[:10]
-    arg = (a.version or "").strip()
     try:
         if not arg:
             version, why = changelog.suggest_version(text, ver["scheme"], current, today)
@@ -1674,9 +1662,25 @@ def cmd_release(a, root):
     cur_v, new_v = changelog.parse_version(current), changelog.parse_version(version)
     if cur_v and new_v <= cur_v:
         raise SystemExit(f"error: {version} is not newer than {current}")
-    tag = f"v{version}" if ver["tag"] else None
+    return text, body, current, version, why
+
+
+def cmd_release(a, root):
+    """Cut a release: the Unreleased changelog entries go under `## [version] - date`, version files
+    are bumped, one `chore(release)` commit on the target branch, optionally a tag. Without --yes it
+    only prints the version and entries for the user to confirm."""
+    cfg = load_config(root)
+    ver, rel = cfg.get("versioning"), cfg["documentation"].get("changelog")
+    if not ver:
+        raise SystemExit('error: versioning is not configured (add `"versioning": {"scheme": "semver", '
+                         '"files": [...], "tag": true}` to .claude/dispatcher.json)')
+    if not rel:
+        raise SystemExit("error: releases need documentation.changelog")
+    today, arg = now()[:10], (a.version or "").strip()
     files = [rel] + list(ver["files"])
     if not a.yes:
+        _, body, current, version, why = _release_plan(root, ver, rel, arg, today)
+        tag = f"v{version}" if ver["tag"] else None
         print(f"RELEASE {version} ({why}; current {current or 'none'})")
         print("\n".join(body))
         print(f"files: {', '.join(files)}" + (f"; tag {tag}" if tag else ""))
@@ -1692,19 +1696,33 @@ def cmd_release(a, root):
         dirty = git(["status", "--porcelain", "--"] + files, root).stdout.strip()
         if dirty:
             raise SystemExit(f"error: uncommitted changes in release files; commit or stash them first:\n{dirty}")
+        # Read only now: an integration that merged while we waited for the lock is included.
+        text, _, _, version, _ = _release_plan(root, ver, rel, arg, today)
+        tag = f"v{version}" if ver["tag"] else None
         if tag and git(["rev-parse", "-q", "--verify", f"refs/tags/{tag}"], root, check=False).returncode == 0:
             raise SystemExit(f"error: tag {tag} already exists")
-        out = {rel: changelog.cut_release(text, version, today)}
+        out = {rel: (changelog.cut_release(text, version, today), changelog.read_text(os.path.join(root, rel))[1])}
         for f in ver["files"]:
-            new = changelog.bump_version(_read(os.path.join(root, f)), version)[0]
+            old, eol = changelog.read_text(os.path.join(root, f))
+            new = changelog.bump_version(old, version)[0]
             if new is None:
                 raise SystemExit(f'error: no version line (version = "...") found in {f}')
-            out[f] = new
-        for f, new in out.items():
-            with open(os.path.join(root, f), "w", encoding="utf-8", newline="\n") as fh:
-                fh.write(new)
-        git(["add", "--"] + files, root)
-        git(["commit", "-q", "-m", f"chore(release): {version}", "--"] + files, root)
+            out[f] = (new, eol)
+        snapshot = {}
+        for f in files:
+            with open(os.path.join(root, f), "rb") as fh:
+                snapshot[f] = fh.read()
+        for f, (new, eol) in out.items():
+            changelog.write_text(os.path.join(root, f), new, eol)
+        try:
+            git(["add", "--"] + files, root)
+            git(["commit", "-q", "-m", f"chore(release): {version}", "--"] + files, root)
+        except RuntimeError as e:  # e.g. a pre-commit hook said no: leave the checkout as it was
+            for f, raw in snapshot.items():
+                with open(os.path.join(root, f), "wb") as fh:
+                    fh.write(raw)
+            git(["reset", "-q", "--"] + files, root, check=False)
+            raise SystemExit(f"error: release commit failed; files restored.\n{e}")
         if tag:
             git(["tag", "-a", tag, "-m", f"Release {version}"], root)
     print(f"RELEASED {version}: {', '.join(files)}" + (f"; tag {tag}" if tag else ""))

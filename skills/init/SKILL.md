@@ -132,8 +132,9 @@ output alone does not mean "ignored".
      ask again): does the user want
      `dispatcher release` to cut versioned releases from the changelog? If so: `scheme` `semver`
      (default) or `calver` (`YYYY.M.N`), `files` holding the project's version string (look for
-     `pyproject.toml`, `package.json`, `__version__`, `build.gradle` `versionName`; only files with a
-     `version = "..."` / `"version": "..."` style line), and `tag` (git tag `v<version>`). Mention
+     `pyproject.toml`, `package.json`, `__version__`; only files whose first such line is
+     `version = "..."`, `"version": "..."` or `__version__ = "..."`; Gradle's `versionName` /
+     `versionCode` are not supported, so Android apps bump those by hand), and `tag` (git tag `v<version>`). Mention
      that the current version comes from the newest `## [x.y.z]` changelog heading, else that file.
    - Design docs that several tasks may edit (CLAUDE.md, architecture docs) should also be
      exclusive resources, one per document; likewise the ideas doc, the backlog doc and the ADR dir. Never make the

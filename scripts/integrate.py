@@ -151,9 +151,8 @@ def _write_metadata(root, cfg, t):
         if bad:
             return False, f"malformed changelog fragment {frag_rel}: " + "; ".join(bad)
         cl = os.path.join(wt, doc["changelog"])
-        old = open(cl, encoding="utf-8").read() if os.path.exists(cl) else ""
-        with open(cl, "w", encoding="utf-8", newline="\n") as f:
-            f.write(changelog.fold_changelog(old, entries, tid, t.get("areas") or [], d.now()[:10]))
+        old, eol = changelog.read_text(cl)
+        changelog.write_text(cl, changelog.fold_changelog(old, entries, tid, t.get("areas") or [], d.now()[:10]), eol)
         d.git(["rm", "-q", frag_rel], wt)
         touched.append(doc["changelog"])
         docs.append(doc["changelog"])

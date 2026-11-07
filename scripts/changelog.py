@@ -28,6 +28,24 @@ _VERSION_LINE = re.compile(r"""(?m)^(\s*["']?_*version_*["']?\s*[:=]\s*["'])([^"
 _LEAD_TAGS = re.compile(r"^- ((?:`[^`]+`\s+)*)")
 
 
+# --------------------------------------------------------------------------- files
+
+def read_text(path):
+    """-> (text with \\n line endings, the file's line ending). Missing file: ("", "\\n")."""
+    try:
+        with open(path, encoding="utf-8", newline="") as f:
+            raw = f.read()
+    except FileNotFoundError:
+        return "", "\n"
+    return raw.replace("\r\n", "\n"), "\r\n" if "\r\n" in raw else "\n"
+
+
+def write_text(path, text, eol="\n"):
+    """Write `text` (\\n line endings) back with the file's own line ending."""
+    with open(path, "w", encoding="utf-8", newline=eol) as f:
+        f.write(text)
+
+
 # --------------------------------------------------------------------------- fragments
 
 def parse_fragment(text):
@@ -63,6 +81,9 @@ def parse_fragment(text):
             bad.append(f"`{line}`: unknown tag {', '.join(unknown)} (allowed: {', '.join(TAGS)})")
         if cat != "Fixed" and set(tags) & set(SEVERITY):
             bad.append(f"`{line}`: critical/major go only on Fixed entries")
+        lead = re.match(r"^`([^`]+)`", m.group(3).strip())
+        if lead and lead.group(1).lower() in TAGS:
+            bad.append(f"`{line}`: text starts with `{lead.group(1)}`, which reads as a tag; reword it")
         cur = {"cat": cat, "tags": [t for t in tags if t in TAGS], "text": m.group(3).strip(), "details": []}
         entries.append(cur)
     for e in entries:
@@ -78,9 +99,12 @@ def render_entry(e, tid, areas=(), date=None):
     return [f"- {head}{e['text']}" + (f" ({tail})" if tail else "")] + [f"  - {k}: {v}" for k, v in e["details"]]
 
 
+_UNRELEASED = re.compile(r"^##\s+\[?unreleased\]?\s*$", re.I)
+
+
 def _unreleased(lines):
-    """(index of `## Unreleased` or None, index of the next `## ` heading)."""
-    idx = next((i for i, l in enumerate(lines) if l.strip().lower() == "## unreleased"), None)
+    """(index of `## Unreleased` / `## [Unreleased]` or None, index of the next `## ` heading)."""
+    idx = next((i for i, l in enumerate(lines) if _UNRELEASED.match(l.strip())), None)
     start = -1 if idx is None else idx
     end = next((i for i in range(start + 1, len(lines)) if lines[i].startswith("## ")), len(lines))
     return idx, end
@@ -107,7 +131,7 @@ def fold_changelog(text, entries, tid, areas=(), date=None):
     for e in entries:
         cats.setdefault(e["cat"], []).extend(render_entry(e, tid, areas, date))
     order = [c for c in CATEGORIES if c in cats] + [c for c in cats if c not in CATEGORIES]
-    block = ["## Unreleased", ""] + ([*other, ""] if other else [])
+    block = [lines[idx].strip(), ""] + ([*other, ""] if other else [])  # keeps the file's spelling
     for c in order:
         if cats[c]:
             block += [f"### {c}", *cats[c], ""]
@@ -193,7 +217,7 @@ def cut_release(text, version, date):
         raise ValueError("nothing to release: `## Unreleased` has no entries")
     lines = text.splitlines()
     idx, end = _unreleased(lines)
-    new = lines[:idx] + ["## Unreleased", "", f"## [{version}] - {date}", "", *body, ""] + lines[end:]
+    new = lines[:idx] + [lines[idx].strip(), "", f"## [{version}] - {date}", "", *body, ""] + lines[end:]
     return "\n".join(new).rstrip("\n") + "\n"
 
 
