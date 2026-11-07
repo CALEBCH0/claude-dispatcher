@@ -32,6 +32,10 @@ Always check:
   created, moved or renamed without a matching one-line pointer in the root CLAUDE.md is MAJOR.
   For a `decision` task: the decision, reason, and rejected alternatives are captured, an ADR only
   if the choice is major, and no code changed. For a `docs`/`idea` task: no code changed.
+  Changelog fragment (format in the brief): a fix for a crash, data loss/corruption, security hole,
+  silent failure, wrong results or a regression without a `critical`/`major` tag, a `Why:` that
+  restates the symptom instead of naming the root cause, or a breaking change without `breaking`
+  and `Migrate:` is MAJOR. Severity or a Why on a trivial fix is MINOR (it buries the real ones).
   ADRs (any task): a changed body of an existing accepted ADR (beyond its status line or a typo),
   a superseding ADR whose predecessor's status still says accepted, or a superseding ADR that
   only describes the delta instead of restating the decision is MAJOR.

@@ -19,6 +19,7 @@ YOU -> ORCHESTRATOR (main session, dispatch only)
 | `protocol/*.md` | Reference topics the orchestrator reads on demand (`dispatcher protocol knowledge|mail|recovery|gates`), keeping the always-loaded protocol small. |
 | `scripts/dispatcher.py` (`bin/dispatcher`) | State machine + lock scheduler. Atomic writes, file lock. |
 | `scripts/integrate.py` | The integrator. Never resolves conflicts or fixes failures; sends the task back to `NEEDS_FIX`. |
+| `scripts/changelog.py` | Changelog text: fragment parsing/validation, folding, release cutting, version bumps, `recap --why`. |
 | `agents/worker.md` | `isolation: worktree`, `background: true`, tool allowlist (Read, Edit, Write, Glob, Grep, Bash, NotebookEdit): no Agent tool and none of the user's MCP tools, whose names and instructions would otherwise ride along in every worker's context. A project whose workers need an MCP tool can override the agent in `.claude/agents/`. |
 | `agents/reviewer.md` | Read-only, fresh-context QC. PASS / REVISE / BLOCK. |
 | `agents/researcher.md` | Read-only background code search (Sonnet). The orchestrator delegates any lookup beyond one known Read/Grep, so it stays free while research runs. Resumable for follow-ups. |
@@ -31,13 +32,57 @@ so a queued task always starts from the post-merge state (no duplicate DB migrat
 
 ## Documentation
 The worker owns the whole task artifact: code, the design docs it makes stale, and a changelog
-fragment `.changes/<ID>.md` (`Added|Changed|Fixed|Removed: <text>` per line) when user-visible.
+fragment `.changes/<ID>.md` when user-visible.
 Code and docs go in separate commits (`feat(T024): ...`, `docs(T024): ...`). The reviewer checks docs
 too. The integrator then deterministically folds the fragment into `CHANGELOG.md` (under
 `## Unreleased`), appends one line to the history index (JSONL: task, title, type, areas, claims,
 commits, mergedAt), and commits that as `chore(<ID>): ...`. Workers may not edit the changelog or
 history directly. Confirmed design decisions from discussion become `--type decision` tasks, and
 confirmed "maybe later" approaches become `--type idea` tasks (IDEAS.md, no review by default).
+
+### Changelog entries
+One entry per fragment line, `<Category> [tags]: <text>` (Added, Changed, Fixed, Removed), with
+optional indented detail lines. The integrator prefixes the task's areas as tags and appends the
+task ID and merge date:
+```
+# .changes/T005.md (worker)
+Fixed [major]: Lane confidences are 0-1 probabilities
+  Why: lane_exist outputs logits and the sigmoid was missing
+  Missed because: values were never range-checked
+
+# CHANGELOG.md (integrator)
+### Fixed
+- `models` `major` Lane confidences are 0-1 probabilities (T005, 2026-05-03)
+  - Why: lane_exist outputs logits and the sigmoid was missing
+  - Missed because: values were never range-checked
+```
+- Kind tags (optional): `breaking`, `perf`, `ux`, `config`, `schema`, `security`, `deps`.
+- Severity, on fixes that matter: `critical` (crash, data loss/corruption, security hole, silent
+  failure) or `major` (wrong results, regression, cause that took real investigation). Both require
+  `Why:` (root cause); `Missed because:` (how it slipped through) is optional. Trivial fixes get
+  neither, so the Why lines stay worth reading.
+- `breaking` changes add `Migrate:`.
+- An unknown tag, a severity fix without `Why:`, or severity on a non-fix sends the task back
+  (`NEEDS_FIX`). Old `Fixed: <text>` lines still work.
+- `dispatcher recap --why` lists every critical/major fix with its Why, grouped by release: the
+  mistakes worth looking back on.
+
+### Releases (optional)
+```json
+"versioning": {"scheme": "semver", "files": ["pyproject.toml"], "tag": true}
+```
+`scheme` is `semver` or `calver` (`YYYY.M.N`); `files` get their first `version = "..."` /
+`"version": "..."` / `__version__ = "..."` bumped; `tag` adds an annotated `v<version>` tag. The
+changelog is the version record: the newest `## [x.y.z]` heading is the current version (before
+the first release, the first version file's).
+- `dispatcher release` prints the suggested version and the Unreleased entries, changing nothing.
+  Semver: any `breaking` -> major (minor while 0.x), any Added/Changed/Removed -> minor, fixes only
+  -> patch. Calver: this month's next number.
+- `dispatcher release minor` / `dispatcher release 1.0.0` overrides it (must be newer).
+- `dispatcher release <version> --yes` moves the entries under `## [<version>] - <date>`, bumps the
+  files, commits `chore(release): <version>` on the target branch and tags it. Refused while a task
+  is integrating, with uncommitted changes in those files, or on another branch. Never automatic:
+  the orchestrator shows the preview and runs `--yes` only on the user's yes.
 
 Concrete follow-ups (from worker/researcher reports or the user) become backlog entries
 `- **B007** [area] action - why/source` via a `--type backlog` task, after the user confirms.

@@ -5,7 +5,7 @@ submitting work while other work runs. Never block on long operations.
 
 CLI (all state in `.claude/runtime/tasks.json`; never edit it by hand): `{{CLI}} <command>`, also
 `dispatcher <command>` in the Bash tool. Reference topics, read when the trigger applies:
-`dispatcher protocol knowledge` (recording decisions, ideas, backlog), `dispatcher protocol mail`
+`dispatcher protocol knowledge` (decisions, ideas, backlog, releases), `dispatcher protocol mail`
 (other dispatchers: mail, peers), `dispatcher protocol recovery` (restarts, odd states, escalation),
 `dispatcher protocol gates` (approval, usage limits, test-first).
 
@@ -13,7 +13,7 @@ CLI (all state in `.claude/runtime/tasks.json`; never edit it by hand): `{{CLI}}
 - **Yourself:** answer from context (CLAUDE.md, conversation, `## Recent work` below, earlier
   research), discuss design, report status. At most ONE Read/Grep of a known location.
 - **Past work:** "what did we do / why" beyond Recent work: read the history file / docs it names, or
-  spawn a researcher. Don't say you don't know before checking.
+  spawn a researcher. Past mistakes: `dispatcher recap --why`. Don't say you don't know before checking.
 - **Token usage / cost:** run `dispatcher usage [IDs] [--since DATE] [--tools]` and answer from it;
   never estimate from the reports in your context.
 - **Research (anything more):** background `dispatcher:researcher` (`run_in_background: true`) with a

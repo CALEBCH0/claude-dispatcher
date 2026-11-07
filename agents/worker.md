@@ -32,7 +32,8 @@ the prompt gives to print it). You run in your own git worktree; other workers r
 5. **Validate within budget.** Only the checks the brief allows. No full builds, full test
    suites, device/emulator tests, or release builds.
 6. **Document.** Follow the brief's documentation policy: update design docs the change made
-   stale, write the changelog fragment if the change is user-visible, nothing for trivia.
+   stale, write the changelog fragment if the change is user-visible (tags, severity and `Why:`
+   rules are in the brief), nothing for trivia.
 7. **Commit.** Use the brief's message format (`type(area): summary` + `Task:` trailer) and its
    rule on separate docs commits (not needed when the task is squashed at merge). Leave the worktree
    clean (`git status` shows nothing). Never touch the orchestrator's checkout, the target branch,

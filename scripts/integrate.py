@@ -14,6 +14,7 @@ import os
 import re
 import subprocess
 
+import changelog
 import dispatcher as d
 import usage
 
@@ -94,48 +95,6 @@ def _protected_edits(root, cfg, t):
     return sorted(f for f in (doc.get("changelog"), doc.get("history")) if f and f in files)
 
 
-def parse_fragment(text):
-    entries, bad = [], []
-    for line in text.splitlines():
-        line = line.strip().lstrip("-* ").strip()
-        if not line:
-            continue
-        cat, sep, body = line.partition(":")
-        cat = cat.strip().capitalize()
-        if not sep or cat not in d.CHANGELOG_CATEGORIES or not body.strip():
-            bad.append(line)
-        else:
-            entries.append((cat, body.strip()))
-    return entries, bad
-
-
-def fold_changelog(text, entries, tid):
-    """Insert entries under '## Unreleased' / '### <Category>'. Everything else is left untouched."""
-    lines = (text or "# Changelog\n").splitlines()
-    idx = next((i for i, l in enumerate(lines) if l.strip().lower() == "## unreleased"), None)
-    if idx is None:
-        h = next((i for i, l in enumerate(lines) if l.startswith("# ")), -1)
-        lines[h + 1:h + 1] = ["", "## Unreleased"]
-        idx = h + 2
-    end = next((i for i in range(idx + 1, len(lines)) if lines[i].startswith("## ")), len(lines))
-    other, cats, cur = [], {}, None
-    for l in lines[idx + 1:end]:
-        if l.startswith("### "):
-            cur = l[4:].strip()
-            cats.setdefault(cur, [])
-        elif cur and l.strip():
-            cats[cur].append(l)
-        elif not cur and l.strip():
-            other.append(l)
-    for cat, body in entries:
-        cats.setdefault(cat, []).append(f"- {body} ({tid})")
-    order = [c for c in d.CHANGELOG_CATEGORIES if c in cats] + [c for c in cats if c not in d.CHANGELOG_CATEGORIES]
-    block = ["## Unreleased", ""] + ([*other, ""] if other else [])
-    for c in order:
-        block += [f"### {c}", *cats[c], ""]
-    return "\n".join(lines[:idx] + block + lines[end:]).rstrip("\n") + "\n"
-
-
 def _tdd_gate(root, cfg, t, wt):
     """Test-first tasks: the first commit holds only tests, and they fail without the change (the
     pre-flight of Ruflo's tdd-repair, moved to merge time). Returns an error message or None."""
@@ -188,13 +147,13 @@ def _write_metadata(root, cfg, t):
     frag = os.path.join(wt, frag_rel)
     if doc.get("changelog") and os.path.exists(frag):
         with open(frag, encoding="utf-8") as f:
-            entries, bad = parse_fragment(f.read())
+            entries, bad = changelog.parse_fragment(f.read())
         if bad:
-            return False, f"malformed changelog fragment lines in {frag_rel}: {bad}"
+            return False, f"malformed changelog fragment {frag_rel}: " + "; ".join(bad)
         cl = os.path.join(wt, doc["changelog"])
         old = open(cl, encoding="utf-8").read() if os.path.exists(cl) else ""
         with open(cl, "w", encoding="utf-8", newline="\n") as f:
-            f.write(fold_changelog(old, entries, tid))
+            f.write(changelog.fold_changelog(old, entries, tid, t.get("areas") or [], d.now()[:10]))
         d.git(["rm", "-q", frag_rel], wt)
         touched.append(doc["changelog"])
         docs.append(doc["changelog"])

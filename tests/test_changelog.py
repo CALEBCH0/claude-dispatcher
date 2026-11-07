@@ -63,16 +63,16 @@ class Fold(unittest.TestCase):
         entries, _ = cl.parse_fragment("Fixed [perf, major]: payload down\n  Why: whole mask serialized\n")
         out = cl.fold_changelog("", entries, "T005", areas=["results"], date="2026-05-03")
         self.assertEqual(out, "# Changelog\n\n## Unreleased\n\n### Fixed\n"
-                              "- `results` `major` `perf` payload down · T005 · 2026-05-03\n"
+                              "- `results` `major` `perf` payload down (T005, 2026-05-03)\n"
                               "  - Why: whole mask serialized\n")
 
     def test_appends_after_old_entries_keeping_their_details(self):
         old = ("# Changelog\n\n## Unreleased\n\n### Fixed\n- old thing (T001)\n"
-               "- `a` `major` older · T002 · 2026-01-01\n  - Why: because\n\n## [0.1.0] - 2026-01-01\n- x\n")
+               "- `a` `major` older (T002, 2026-01-01)\n  - Why: because\n\n## [0.1.0] - 2026-01-01\n- x\n")
         entries, _ = cl.parse_fragment("Added: new\nFixed: small\n")
         out = cl.fold_changelog(old, entries, "T003", areas=[], date="2026-02-02")
-        self.assertIn("### Added\n- new · T003 · 2026-02-02\n\n### Fixed\n- old thing (T001)\n"
-                      "- `a` `major` older · T002 · 2026-01-01\n  - Why: because\n- small · T003 · 2026-02-02\n",
+        self.assertIn("### Added\n- new (T003, 2026-02-02)\n\n### Fixed\n- old thing (T001)\n"
+                      "- `a` `major` older (T002, 2026-01-01)\n  - Why: because\n- small (T003, 2026-02-02)\n",
                       out)
         self.assertTrue(out.endswith("## [0.1.0] - 2026-01-01\n- x\n"))
 
@@ -82,9 +82,9 @@ class Fold(unittest.TestCase):
 
 
 LOG = ("# Changelog\n\n## Unreleased\n\n{unreleased}\n"
-       "## [0.3.1] - 2026-10-01\n### Fixed\n- `gui` `critical` thread died · T002 · 2026-09-30\n"
-       "  - Why: missing import\n  - Missed because: exceptions swallowed\n- tiny · T003 · 2026-09-30\n\n"
-       "## [0.3.0] - 2026-09-01\n### Added\n- first · T001 · 2026-08-30\n")
+       "## [0.3.1] - 2026-10-01\n### Fixed\n- `gui` `critical` thread died (T002, 2026-09-30)\n"
+       "  - Why: missing import\n  - Missed because: exceptions swallowed\n- tiny (T003, 2026-09-30)\n\n"
+       "## [0.3.0] - 2026-09-01\n### Added\n- first (T001, 2026-08-30)\n")
 
 
 class Versions(unittest.TestCase):
@@ -97,10 +97,10 @@ class Versions(unittest.TestCase):
 
     def test_semver_suggestions(self):
         s = lambda body, cur="1.2.3": cl.suggest_version(self.log(body), "semver", cur, "2026-11-06")[0]
-        self.assertEqual(s("### Fixed\n- a · T9 · d\n"), "1.2.4")
-        self.assertEqual(s("### Added\n- a · T9 · d\n### Fixed\n- b · T9 · d\n"), "1.3.0")
-        self.assertEqual(s("### Changed\n- `core` `breaking` a · T9 · d\n"), "2.0.0")
-        self.assertEqual(s("### Changed\n- `breaking` a · T9 · d\n", "0.3.1"), "0.4.0")  # 0.x: minor
+        self.assertEqual(s("### Fixed\n- a (T9, d)\n"), "1.2.4")
+        self.assertEqual(s("### Added\n- a (T9, d)\n### Fixed\n- b (T9, d)\n"), "1.3.0")
+        self.assertEqual(s("### Changed\n- `core` `breaking` a (T9, d)\n"), "2.0.0")
+        self.assertEqual(s("### Changed\n- `breaking` a (T9, d)\n", "0.3.1"), "0.4.0")  # 0.x: minor
         self.assertEqual(s("### Fixed\n- a\n", None), "0.1.0")
 
     def test_calver_suggestions(self):
@@ -110,8 +110,8 @@ class Versions(unittest.TestCase):
         self.assertEqual(s(None), "2026.11.0")
 
     def test_cut_release_moves_unreleased_under_a_heading(self):
-        out = cl.cut_release(self.log("### Added\n- new · T9 · d\n"), "0.4.0", "2026-11-06")
-        self.assertIn("## Unreleased\n\n## [0.4.0] - 2026-11-06\n\n### Added\n- new · T9 · d\n\n## [0.3.1]", out)
+        out = cl.cut_release(self.log("### Added\n- new (T9, d)\n"), "0.4.0", "2026-11-06")
+        self.assertIn("## Unreleased\n\n## [0.4.0] - 2026-11-06\n\n### Added\n- new (T9, d)\n\n## [0.3.1]", out)
         with self.assertRaises(ValueError):
             cl.cut_release(self.log(""), "0.4.0", "2026-11-06")
 
@@ -125,7 +125,7 @@ class Versions(unittest.TestCase):
         self.assertEqual(cl.bump_version("name = 'x'\n", "1.0.0"), (None, None))
 
     def test_why_lists_only_critical_and_major_fixes(self):
-        text = self.log("### Fixed\n- `models` `major` logits · T9 · d\n  - Why: no sigmoid\n- small · T10 · d\n")
+        text = self.log("### Fixed\n- `models` `major` logits (T9, d)\n  - Why: no sigmoid\n- small (T10, d)\n")
         out = "\n".join(cl.why_lines(text))
         self.assertIn("Unreleased", out)
         self.assertIn("`major` logits", out)
@@ -148,7 +148,7 @@ class Integrate(Base):
         out = self.merge("Fixed [major]: lane confidences are probabilities\n  Why: sigmoid was missing\n")
         self.assertIn("DONE T001", out)
         log = git(self.root, "show", "main:CHANGELOG.md")
-        self.assertIn(f"- `core` `major` lane confidences are probabilities · T001 · {TODAY}\n"
+        self.assertIn(f"- `core` `major` lane confidences are probabilities (T001, {TODAY})\n"
                       "  - Why: sigmoid was missing", log)
         self.assertFalse(os.path.exists(os.path.join(self.root, ".changes", "T001.md")))
 
@@ -170,7 +170,7 @@ class Release(Base):
     def setUp(self):
         super().setUp()
         write(os.path.join(self.root, "CHANGELOG.md"),
-              LOG.format(unreleased="### Added\n- `core` new thing · T009 · 2026-11-01\n"))
+              LOG.format(unreleased="### Added\n- `core` new thing (T009, 2026-11-01)\n"))
         write(os.path.join(self.root, "pyproject.toml"), '[project]\nname = "x"\nversion = "0.3.1"\n')
         git(self.root, "add", "-A")
         git(self.root, "commit", "-qm", "seed")
@@ -216,7 +216,7 @@ class Release(Base):
 class RecapWhy(Base):
     def test_recap_why(self):
         write(os.path.join(self.root, "CHANGELOG.md"),
-              LOG.format(unreleased="### Fixed\n- `m` `major` logits · T9 · d\n  - Why: no sigmoid\n"))
+              LOG.format(unreleased="### Fixed\n- `m` `major` logits (T9, d)\n  - Why: no sigmoid\n"))
         out = self.cli("recap", "--why")
         self.assertIn("Why: no sigmoid", out)
         self.assertIn("Missed because: exceptions swallowed", out)

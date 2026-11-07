@@ -17,6 +17,8 @@ import sys
 import time
 from collections import Counter
 
+import changelog
+
 STATUSES = [
     "QUEUED",       # waiting for locks / worker slot / dependencies
     "RUNNING",      # worker agent implementing
@@ -313,6 +315,13 @@ def load_config(root):
     # Root-anchored; `**/` = any folder (see match_path).
     doc.setdefault("docs_paths", ["**/README.md", "**/CLAUDE.md", "CHANGELOG.md", "docs/**",
                                   doc["fragments_dir"] + "/**"])
+    ver = cfg.get("versioning")              # absent/null = no releases; `dispatcher release` cuts one
+    if ver is not None:
+        ver.setdefault("scheme", "semver")
+        ver.setdefault("files", [])          # files whose `version = "..."` line is bumped too
+        ver.setdefault("tag", False)         # also create git tag v<version>
+        if ver["scheme"] not in changelog.SCHEMES:
+            raise SystemExit(f"error: versioning.scheme must be one of {changelog.SCHEMES}, got {ver['scheme']!r}")
     return cfg
 
 
@@ -330,7 +339,7 @@ def is_doc_path(cfg, path):
     doc = cfg["documentation"]
     pats = list(doc["docs_paths"]) + [p for p in (doc.get("changelog"), doc.get("history")) if p]
     return any(match_path(path, p) for p in pats)
-CHANGELOG_CATEGORIES = ["Added", "Changed", "Fixed", "Removed"]
+CHANGELOG_CATEGORIES = changelog.CATEGORIES
 
 
 class State:
@@ -861,9 +870,18 @@ def doc_policy(cfg, t):
              "(path + what it covers) in sync; agents that never open files in that folder rely on it. The root "
              "CLAUDE.md is usually an exclusive resource: report BLOCKED if you don't hold it.")
     if doc.get("changelog"):
-        L += [f"Changelog: never edit `{doc['changelog']}` directly. Write `{doc['fragments_dir']}/{tid}.md` with one "
-              f"line per entry, each `<Category>: <user-facing text>`, Category one of "
-              f"{'/'.join(CHANGELOG_CATEGORIES)}. The integrator folds it into the changelog."]
+        L += [f"Changelog: never edit `{doc['changelog']}` directly. Write `{doc['fragments_dir']}/{tid}.md`, one "
+              f"entry per line: `<Category> [tags]: <user-facing text>`, Category one of "
+              f"{'/'.join(CHANGELOG_CATEGORIES)}. Optional tags: {', '.join(changelog.KINDS)} (the integrator adds "
+              "the task's areas itself). A fix that matters gets a severity tag: `critical` (crash, data loss or "
+              "corruption, security hole, silent failure) or `major` (wrong results, a regression, or a cause that "
+              "took real investigation), plus an indented `Why: <root cause>` line and, when you can tell, "
+              "`Missed because: <how it slipped through>`; one plain line each. Trivial fixes (cosmetic, typo, "
+              "obvious one-liner): no severity, no Why. A `breaking` change adds `Migrate: <what callers change>`. "
+              "Example:\n"
+              "    Fixed [major]: Lane confidences are 0-1 probabilities (were raw logits)\n"
+              "      Why: the model's lane_exist head outputs logits and the sigmoid was missing.\n"
+              "The integrator folds it into the changelog; a malformed fragment sends the task back."]
     fmt = (f"Commit messages: `<type>(<area>): <summary>` (type: feat/fix/refactor/perf/test/docs/chore; "
            f"area: {', '.join(t.get('areas') or []) or 'the subsystem you changed'}), imperative, under ~72 chars, "
            f"no task ID in the subject; end each message with a trailer line `Task: {tid}`.")
@@ -1600,7 +1618,96 @@ def recap_lines(root, cfg, n=15):
 
 
 def cmd_recap(a, root):
-    print("\n".join(recap_lines(root, load_config(root))) or "no history or backlog yet")
+    cfg = load_config(root)
+    if a.why:
+        rel = cfg["documentation"].get("changelog")
+        lines = changelog.why_lines(_read(os.path.join(root, rel)) if rel else "")
+        print(f"critical/major fixes in {rel} (newest first):\n" + "\n".join(lines) if lines
+              else f"no critical or major fixes in {rel or 'the changelog'}")
+        return
+    print("\n".join(recap_lines(root, cfg)) or "no history or backlog yet")
+
+
+def _read(path):
+    if not os.path.exists(path):
+        return ""
+    with open(path, encoding="utf-8") as f:
+        return f.read()
+
+
+def cmd_release(a, root):
+    """Cut a release: the Unreleased changelog entries go under `## [version] - date`, version files
+    are bumped, one `chore(release)` commit on the target branch, optionally a tag. Without --yes it
+    only prints the version and entries for the user to confirm."""
+    cfg = load_config(root)
+    ver, rel = cfg.get("versioning"), cfg["documentation"].get("changelog")
+    if not ver:
+        raise SystemExit('error: versioning is not configured (add `"versioning": {"scheme": "semver", '
+                         '"files": [...], "tag": true}` to .claude/dispatcher.json)')
+    if not rel:
+        raise SystemExit("error: releases need documentation.changelog")
+    text = _read(os.path.join(root, rel))
+    body = changelog.unreleased_body(text)
+    if not body:
+        raise SystemExit(f"error: nothing to release: `## Unreleased` in {rel} has no entries")
+    current = changelog.current_version(text)
+    for f in ([] if current else ver["files"]):  # no release heading yet: start from the project's version
+        current = changelog.bump_version(_read(os.path.join(root, f)), "0")[1]
+        if current:
+            break
+    today = now()[:10]
+    arg = (a.version or "").strip()
+    try:
+        if not arg:
+            version, why = changelog.suggest_version(text, ver["scheme"], current, today)
+        elif arg in changelog.LEVELS:
+            if ver["scheme"] != "semver":
+                raise SystemExit(f"error: {arg} needs scheme semver; give the version, e.g. "
+                                 f"{today[:4]}.{int(today[5:7])}.0")
+            version, why = changelog.bump(current or "0.0.0", arg), f"{arg} (requested)"
+        elif changelog.parse_version(arg):
+            version, why = arg.lstrip("v"), "requested"
+        else:
+            raise SystemExit(f"error: expected major, minor, patch or a version like 1.2.3, got {arg!r}")
+    except ValueError as e:
+        raise SystemExit(f"error: {e}")
+    cur_v, new_v = changelog.parse_version(current), changelog.parse_version(version)
+    if cur_v and new_v <= cur_v:
+        raise SystemExit(f"error: {version} is not newer than {current}")
+    tag = f"v{version}" if ver["tag"] else None
+    files = [rel] + list(ver["files"])
+    if not a.yes:
+        print(f"RELEASE {version} ({why}; current {current or 'none'})")
+        print("\n".join(body))
+        print(f"files: {', '.join(files)}" + (f"; tag {tag}" if tag else ""))
+        print(f"Show the user the version and entries; on a yes: dispatcher release {version} --yes")
+        return
+    with State(root) as st:  # holds the board lock, so no integration starts meanwhile
+        busy = [t["id"] for t in st.tasks.values() if t["status"] == "INTEGRATING"]
+        if busy:
+            raise SystemExit(f"error: {busy[0]} is integrating; release after it finishes")
+        target = resolve_target(root, cfg)
+        if current_branch(root) != target:
+            raise SystemExit(f"error: release from a checkout of {target} (this one is on {current_branch(root)})")
+        dirty = git(["status", "--porcelain", "--"] + files, root).stdout.strip()
+        if dirty:
+            raise SystemExit(f"error: uncommitted changes in release files; commit or stash them first:\n{dirty}")
+        if tag and git(["rev-parse", "-q", "--verify", f"refs/tags/{tag}"], root, check=False).returncode == 0:
+            raise SystemExit(f"error: tag {tag} already exists")
+        out = {rel: changelog.cut_release(text, version, today)}
+        for f in ver["files"]:
+            new = changelog.bump_version(_read(os.path.join(root, f)), version)[0]
+            if new is None:
+                raise SystemExit(f'error: no version line (version = "...") found in {f}')
+            out[f] = new
+        for f, new in out.items():
+            with open(os.path.join(root, f), "w", encoding="utf-8", newline="\n") as fh:
+                fh.write(new)
+        git(["add", "--"] + files, root)
+        git(["commit", "-q", "-m", f"chore(release): {version}", "--"] + files, root)
+        if tag:
+            git(["tag", "-a", tag, "-m", f"Release {version}"], root)
+    print(f"RELEASED {version}: {', '.join(files)}" + (f"; tag {tag}" if tag else ""))
 
 
 def mark_session(root):
@@ -1898,7 +2005,11 @@ def main():
     p.add_argument("id"); p.add_argument("verdict", choices=["pass", "revise", "block"])
     p.add_argument("issues", nargs="?"); p.add_argument("--critical", action="store_true",
                                                         help="critical issues: counts as a failed round")
-    sp.add_parser("recap")
+    p = sp.add_parser("recap")
+    p.add_argument("--why", action="store_true", help="critical/major fixes with their causes, by version")
+    p = sp.add_parser("release", help="cut a release from the Unreleased changelog entries")
+    p.add_argument("version", nargs="?", help="major|minor|patch or an exact version (default: suggested)")
+    p.add_argument("--yes", action="store_true", help="do it (without: print the version and entries only)")
     sp.add_parser("enable", help="turn dispatcher mode back on in this checkout")
     p = sp.add_parser("disable", help="turn dispatcher mode off in this checkout (board is kept)")
     p.add_argument("--force", action="store_true", help="even with live workers/reviewers/integrations")

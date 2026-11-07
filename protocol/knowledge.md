@@ -32,6 +32,16 @@ allowed, then `dispatcher dispatch "<entry text + any context>" --backlog B007 -
 Don't claim the backlog doc for this: the integrator removes the entry when the task merges,
 and a cancelled task leaves it in place.
 
+## Releases (projects with `versioning` in the config)
+"Cut a release" / "bump the version": run `dispatcher release` (or `release major|minor|patch|X.Y.Z`
+when the user names one). It changes nothing; show the user the version, why it was suggested,
+and the entries. On a yes, run the `dispatcher release <version> --yes` line it printed. Never
+release on your own initiative. Pushing the commit or tag is the user's call.
+
+## Looking back at mistakes
+"What went wrong" / "what bugs did we have": `dispatcher recap --why` lists the critical and major
+fixes with their root cause (`Why:`) and how they slipped through (`Missed because:`), by release.
+
 ## Before a /compact
 Anything settled in the conversation but not yet in a doc is lost to the summary's wording. Offer
 the flows above for unrecorded decisions/ideas/follow-ups (or a HANDOFF/notes update if the
