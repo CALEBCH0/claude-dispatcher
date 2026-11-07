@@ -17,7 +17,8 @@ output alone does not mean "ignored".
    Never regenerate it from the template. Leave `.claude/runtime/` (task state) untouched; if
    `dispatcher status` shows active tasks, warn that resource renames affect their claims.
    Also ask any step-3 settings question not yet answered (e.g. commit attribution when
-   `.claude/settings.json` has no `attribution` key), and run the nested-CLAUDE.md check from
+   `.claude/settings.json` has no `attribution` key) and the step-2 `versioning` question when the
+   config has no `versioning` key at all (`null` means the user already declined), and run the nested-CLAUDE.md check from
    step 1 (new nested files missing from `design_docs`/resources; split suggestion if the root
    file has grown), and the CLAUDE.md conflicts check from step 1: offer to move dispatcher
    rules found in CLAUDE.md (workflow, delegation, commit/merge rules) into `.claude/dispatcher.md`,
@@ -127,7 +128,8 @@ output alone does not mean "ignored".
      or other extensions that also match code/config). Check each path with
      `git check-ignore -q`; if the history file or changelog would be ignored, propose a tracked
      location instead (e.g. `docs/history.jsonl`).
-   - `versioning` (optional; ask once, leave it out on a no): does the user want
+   - `versioning` (optional; ask once, write `"versioning": null` on a no so update mode doesn't
+     ask again): does the user want
      `dispatcher release` to cut versioned releases from the changelog? If so: `scheme` `semver`
      (default) or `calver` (`YYYY.M.N`), `files` holding the project's version string (look for
      `pyproject.toml`, `package.json`, `__version__`, `build.gradle` `versionName`; only files with a
