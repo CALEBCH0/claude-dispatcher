@@ -20,10 +20,14 @@ YOU -> ORCHESTRATOR (main session, dispatch only)
 | `scripts/dispatcher.py` (`bin/dispatcher`) | State machine + lock scheduler. Atomic writes, file lock. |
 | `scripts/integrate.py` | The integrator. Never resolves conflicts or fixes failures; sends the task back to `NEEDS_FIX`. |
 | `scripts/changelog.py` | Changelog text: fragment parsing/validation, folding, release cutting, version bumps, `recap --why`. |
+| `scripts/rules.py` | Path patterns, commit subject format, trailers, co-change rules. Standalone: the commit-msg hook runs a copy. |
+| `scripts/manual.py` | `dispatcher record` / `submit`: the user's own changes, as tasks. |
+| `scripts/hook.py` + `scripts/commit_msg.py` | `dispatcher hook install|uninstall|status`, and the hook itself. |
 | `agents/worker.md` | `isolation: worktree`, `background: true`, tool allowlist (Read, Edit, Write, Glob, Grep, Bash, NotebookEdit): no Agent tool and none of the user's MCP tools, whose names and instructions would otherwise ride along in every worker's context. A project whose workers need an MCP tool can override the agent in `.claude/agents/`. |
 | `agents/reviewer.md` | Read-only, fresh-context QC. PASS / REVISE / BLOCK. |
 | `agents/researcher.md` | Read-only background code search (Sonnet). The orchestrator delegates any lookup beyond one known Read/Grep, so it stays free while research runs. Resumable for follow-ups. |
 | `skills/init`, `status`, `recover`, `enable`, `disable`, `tdd` | `/dispatcher:init`, `/dispatcher:status`, `/dispatcher:recover`, `/dispatcher:enable`, `/dispatcher:disable`, `/dispatcher:tdd "<request>"` (dispatch test-first). |
+| `skills/commit`, `submit` | `/dispatcher:commit` / `/dispatcher:submit`: your own edits, in the dispatcher's format (below). |
 
 ## Task lifecycle
 `QUEUED -> RUNNING -> REVIEW -> READY -> INTEGRATING -> DONE`, plus `BLOCKED`, `NEEDS_FIX`,
@@ -106,6 +110,70 @@ The history record's `docs` field comes from the final diff.
 | BACKLOG | what is decided but not yet scheduled |
 | ROADMAP | what we intend to do |
 | dispatcher task | what is being done now |
+
+## Your own changes: commit or submit
+Edits you make by hand get the same records as dispatched work. Both skills read your diff,
+suggest how to group it into commits (by purpose, then area; a file is never split), pick type,
+areas, title and changelog lines, ask you for the Why of a `critical`/`major` fix, propose the doc
+edits the change needs, and check the co-change rules. They differ in who finishes the work:
+
+| | `/dispatcher:commit` | `/dispatcher:submit` |
+|---|---|---|
+| Lands | now, one commit per group | through the pipeline, as a task |
+| Docs + changelog lines | written in your session | a worker writes them on the task branch |
+| Review / integration checks | no | yes |
+| Locks | refuses on a resource a running task holds (`--allow-locked` overrides) | claims them, waits its turn |
+| Your checkout | committed in place | the files move to `dispatch/T0xx` and come back with the merge |
+| For | small fixes, docs, config | large or risky changes |
+
+`commit` suggests `submit` for a group that touches an exclusive resource, is a `critical` fix,
+or is large. Both get the next T-number from the shared counter; afterwards a committed change and
+a submitted one look the same in `git log --grep "Task: T052"`, the changelog, `status` and `recap`
+(the history record's `origin` is `commit`, `submit` or `dispatch`). The commands under them:
+`dispatcher record <files> --title ... [--fragment f] [--rule-skip "..."] [--dry-run]` (checks,
+then one commit with the changelog/history/backlog updates) and
+`dispatcher submit "<desc>" --files ... --title ...` (commits the files onto the task branch through
+a temporary index, takes them out of your checkout, starts the task with a brief that says the
+code is done).
+
+## Co-change rules
+"When X changes, Y must change too", checked by code instead of remembered:
+```json
+"documentation": {"rules": [{
+  "name": "schema-version",
+  "when": ["**/*Entity.kt", "**/db/schema/**"],
+  "update": ["**/Versions.kt", "docs/VERSIONS.md"],
+  "checks": [
+    {"file": "**/Versions.kt", "increment": "SCHEMA_VERSION\\s*=\\s*(\\d+)", "as": "v"},
+    {"file": "docs/VERSIONS.md", "added_line": "^\\|\\s*{v}\\s*\\|.+"}
+  ],
+  "why": "a schema change needs a version bump and a VERSIONS.md row"
+}]}
+```
+- A rule fires when a changed file matches `when`; every `update` pattern must then match a
+  changed file. Checks: `increment` (the captured number goes up by exactly 1 against the base),
+  `added_line` (a newly added line matches; `{v}` = a value captured with `as`, `{task}` = the task
+  ID, skipped for hand commits that don't have one yet), `immutable` (existing files under a
+  pattern never change, e.g. exported Room schemas).
+- Checked by the integrator (`NEEDS_FIX` with the rule's `why`), `record`, and the hook. Worker
+  briefs list the rules; the reviewer judges what code can't: that the new row describes this change.
+- A rule that doesn't apply (a comment-only edit): commit trailer `Rule-skip: <rule>: <reason>`
+  (`--rule-skip` for `record`). The reviewer judges the reason; the trailer survives the squash and
+  lands in the history record.
+- Make the version files an exclusive resource too, so two tasks never bump at once.
+- `/dispatcher:init` looks for "when you change X, update Y" instructions in CLAUDE.md and offers them as rules.
+
+## Commit hook (optional)
+`dispatcher hook install` (init asks; `"commit_hook": true` records the choice, and session start
+reminds clones that lack it) adds a `commit-msg` hook that checks commits made anywhere, IDE
+included: the subject is `type(area): summary` with a known area; and for hand commits in the main
+checkout, no direct changelog/history edits and the co-change rules. Merges, reverts and
+`fixup!`/`squash!` pass; commits the dispatcher made itself (record, release, integrator) pass;
+worker checkouts get the subject check only (their task is checked as a whole at merge). A commit
+without a `Task:` trailer gets a reminder, not a block. The code is copied to
+`.git/dispatcher-hook/` (works after plugin updates; `install` refreshes it), an existing hook or
+`core.hooksPath` is never overwritten (install prints the line to add there), and
+`git commit --no-verify` skips it.
 
 ## Per-project files
 | File | Tracked? | Content |

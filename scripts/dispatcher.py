@@ -18,6 +18,7 @@ import time
 from collections import Counter
 
 import changelog
+import rules
 
 STATUSES = [
     "QUEUED",       # waiting for locks / worker slot / dependencies
@@ -39,9 +40,9 @@ TERMINAL = {"DONE", "CANCELLED"}
 
 # --------------------------------------------------------------------------- paths / git
 
-def git(args, cwd, check=True):
+def git(args, cwd, check=True, env=None):
     r = subprocess.run(["git"] + args, cwd=cwd, capture_output=True, text=True,
-                       encoding="utf-8", errors="replace")
+                       encoding="utf-8", errors="replace", env={**os.environ, **env} if env else None)
     if check and r.returncode != 0:
         raise RuntimeError(f"git {' '.join(args)} failed in {cwd}:\n{r.stderr.strip()}")
     return r
@@ -315,6 +316,10 @@ def load_config(root):
     # Root-anchored; `**/` = any folder (see match_path).
     doc.setdefault("docs_paths", ["**/README.md", "**/CLAUDE.md", "CHANGELOG.md", "docs/**",
                                   doc["fragments_dir"] + "/**"])
+    doc.setdefault("rules", [])         # co-change rules: when X changes, Y must change too (rules.py)
+    errs = rules.validate_rules(doc["rules"])
+    if errs:
+        raise SystemExit("error: " + "; ".join(errs))
     ver = cfg.get("versioning")              # absent/null = no releases; `dispatcher release` cuts one
     if ver is not None and not isinstance(ver, dict):
         raise SystemExit(f"error: versioning must be an object like {{\"scheme\": \"semver\"}} or null, got {ver!r}")
@@ -404,35 +409,7 @@ def set_status(task, status, why=None):
 
 # --------------------------------------------------------------------------- resources
 
-_GLOB_CACHE = {}
-
-
-def _glob_regex(pattern):
-    """Repo-root-anchored glob: `*`/`?` stay within one path segment, `**/` = any folders
-    (including none), `**` = anything. A leading `/` is allowed and means the same as none."""
-    rx = _GLOB_CACHE.get(pattern)
-    if rx is None:
-        p, out, i = pattern.replace("\\", "/").lstrip("/"), [], 0
-        while i < len(p):
-            if p.startswith("**/", i):
-                out.append("(?:.*/)?"); i += 3
-            elif p.startswith("**", i):
-                out.append(".*"); i += 2
-            elif p[i] == "*":
-                out.append("[^/]*"); i += 1
-            elif p[i] == "?":
-                out.append("[^/]"); i += 1
-            else:
-                out.append(re.escape(p[i])); i += 1
-        rx = _GLOB_CACHE[pattern] = re.compile("".join(out) + r"\Z")
-    return rx
-
-
-def match_path(path, pattern):
-    """Patterns are relative to the repo root: `CLAUDE.md` is only the root file and
-    `ml/CLAUDE.md` only that one; write `**/CLAUDE.md` to mean every folder. (No gitignore-style
-    "bare name matches anywhere": that made a root-file lock also lock every nested namesake.)"""
-    return bool(_glob_regex(pattern).match(path.replace("\\", "/").lstrip("/")))
+match_path = rules.match_path  # shared with the commit-msg hook
 
 
 def lint_patterns(cfg, root):
@@ -519,9 +496,9 @@ def main_dirty(root):
 
 # --------------------------------------------------------------------------- commands
 
-def cmd_new(a, root):
-    cfg = load_config(root)
-    claims = [c.strip() for c in (a.claims or "").split(",") if c.strip()]
+def task_fields(cfg, a):
+    """Validated (claims, types, areas, backlog id) from a command's --claims/--type/--areas/--backlog."""
+    claims = [c.strip() for c in (getattr(a, "claims", None) or "").split(",") if c.strip()]
     unknown = [c for c in claims if c not in cfg["exclusive_resources"]]
     if unknown:
         raise SystemExit(f"error: unknown resources {unknown}; known: {list(cfg['exclusive_resources'])}")
@@ -536,6 +513,28 @@ def cmd_new(a, root):
     backlog = (a.backlog or "").strip().upper() or None
     if backlog and not BACKLOG_ID.match(backlog):
         raise SystemExit(f"error: --backlog must look like B007, got {a.backlog!r}")
+    return claims, types, areas, backlog
+
+
+def new_task(tid, desc, title, types, areas, claims, backlog=None, **extra):
+    t = {
+        "id": tid, "title": title or desc.splitlines()[0][:80], "desc": desc,
+        "type": types, "areas": areas,
+        "status": "QUEUED", "claims": claims,
+        "qc": not NO_QC_BY_DEFAULT.intersection(types), "depends_on": [],
+        "target": None, "base_commit": None, "branch": f"dispatch/{tid}",
+        "worktree": None, "agent": None, "reviewer": None, "orig_branch": None,
+        "resume": False, "created": now(), "updated": now(), "notes": [],
+        "backlog_item": backlog, "hard": False, "fail_rounds": 0, "tdd": False, "approved": False,
+        "origin": "dispatch",
+    }
+    t.update(extra)
+    return t
+
+
+def cmd_new(a, root):
+    cfg = load_config(root)
+    claims, types, areas, backlog = task_fields(cfg, a)
     if a.tdd and not cfg.get("tdd"):
         raise SystemExit("error: --tdd: tdd is not configured (add a `tdd` section to dispatcher.json; "
                          "/dispatcher:init offers it)")
@@ -546,16 +545,9 @@ def cmd_new(a, root):
         n = next_task_id(root, st.data["next_id"])
         tid = f"T{n:03d}"
         st.data["next_id"] = n + 1
-        st.tasks[tid] = {
-            "id": tid, "title": a.title or a.desc.splitlines()[0][:80], "desc": a.desc,
-            "type": types, "areas": areas,
-            "status": "QUEUED", "claims": claims,
-            "qc": a.qc or (not a.no_qc and not NO_QC_BY_DEFAULT.intersection(types)), "depends_on": deps,
-            "target": None, "base_commit": None, "branch": f"dispatch/{tid}",
-            "worktree": None, "agent": None, "reviewer": None, "orig_branch": None,
-            "resume": False, "created": now(), "updated": now(), "notes": [],
-            "backlog_item": backlog, "hard": bool(a.hard), "fail_rounds": 0, "tdd": tdd, "approved": False,
-        }
+        st.tasks[tid] = new_task(tid, a.desc, a.title, types, areas, claims, backlog, depends_on=deps,
+                                 qc=a.qc or (not a.no_qc and not NO_QC_BY_DEFAULT.intersection(types)),
+                                 hard=bool(a.hard), tdd=tdd)
         print(f"{tid} created (QUEUED) type={','.join(types)} claims={claims or '-'} "
               f"qc={'yes' if st.tasks[tid]['qc'] else 'no'}{' tdd=yes' if tdd else ''} "
               f"model={model_name(worker_model(cfg, st.tasks[tid]))}")
@@ -693,6 +685,15 @@ def render_brief(root, cfg, t):
         L.append(f"Put your worktree on the task branch at the correct base commit. Run:\n"
                  f"    git checkout -B {t['branch']} {t['base_commit']}")
     L.append("Report the branch name Claude Code originally created for this worktree as ORIG_BRANCH.")
+    if t.get("submitted"):
+        sha = t["submitted"][:10]
+        L += ["", "## Submitted change (already implemented by the user)",
+              f"The user wrote this change by hand: commit {sha} on your branch (`git show {sha}`). Do not redo, "
+              "restyle or revert it, and never rewrite that commit; commit on top of it. Your job: (1) the "
+              "changelog fragment, using the user's notes in the task (any Why they gave goes in the `Why:` "
+              "line); (2) the docs the change made stale; (3) the co-change rules below, with the smallest edit "
+              "that satisfies them; (4) a real bug you notice: fix it only if it is small and certain, and say "
+              "so in NOTES."]
     L += ["", f"Target branch: `{t['target']}` (never commit to it or touch the orchestrator's checkout `{root}`)",
           "", "## Branch check (ALWAYS, after setup and before editing anything)",
           f"Confirm `git rev-parse --abbrev-ref HEAD` prints `{t['branch']}`. This task merges into "
@@ -884,6 +885,12 @@ def doc_policy(cfg, t):
               "    Fixed [major]: Lane confidences are 0-1 probabilities (were raw logits)\n"
               "      Why: the model's lane_exist head outputs logits and the sigmoid was missing.\n"
               "The integrator folds it into the changelog; a malformed fragment sends the task back."]
+    if doc["rules"]:
+        L += ["Co-change rules (checked when the task merges; a miss sends it back):"]
+        L += [rules.describe(r) for r in doc["rules"]]
+        L.append(f"`{{task}}` in a pattern is this task's ID ({tid}). If a rule fires but doesn't apply to this "
+                 "change (e.g. a comment-only edit), add the commit trailer `Rule-skip: <rule>: <reason>`; the "
+                 "reviewer judges the reason.")
     fmt = (f"Commit messages: `<type>(<area>): <summary>` (type: feat/fix/refactor/perf/test/docs/chore; "
            f"area: {', '.join(t.get('areas') or []) or 'the subsystem you changed'}), imperative, under ~72 chars, "
            f"no task ID in the subject; end each message with a trailer line `Task: {tid}`.")
@@ -907,14 +914,7 @@ def bash_form(cmd, cwd):
     return cmd
 
 
-def deep_merge(base, over):
-    """Dicts merge recursively; anything else (lists, strings) in `over` replaces `base`."""
-    if isinstance(base, dict) and isinstance(over, dict):
-        out = dict(base)
-        for k, v in over.items():
-            out[k] = deep_merge(base.get(k), v) if k in base else v
-        return out
-    return over
+deep_merge = rules.deep_merge
 
 
 def wsl_path(p):
@@ -1018,7 +1018,35 @@ def commit_trailers(t):
     lines = [f"Task: {t['id']}"]
     if t.get("backlog_item"):
         lines.append(f"Backlog: {t['backlog_item']}")
+    lines += [f"Rule-skip: {k}: {v}" for k, v in sorted((t.get("rule_skips") or {}).items())]
     return "\n".join(lines)
+
+
+def remove_backlog_entry(path, bid):
+    """Drop the `- **B007** ...` line. -> True if it was there."""
+    if not os.path.exists(path):
+        return False
+    with open(path, encoding="utf-8", newline="") as f:
+        lines = f.read().splitlines(keepends=True)
+    entry = re.compile(r"^\s*[-*]\s*\*\*" + re.escape(bid) + r"\*\*")
+    kept = [l for l in lines if not entry.match(l)]
+    if len(kept) == len(lines):
+        return False
+    with open(path, "w", encoding="utf-8", newline="") as f:
+        f.write("".join(kept))
+    return True
+
+
+def append_history(cfg, base, rec):
+    """Append one record to the tracked history file under `base`. -> its path, or None (off/ignored)."""
+    rel = cfg["documentation"].get("history")
+    if not rel or git(["check-ignore", "-q", rel], base, check=False).returncode == 0:
+        return None
+    p = os.path.join(base, rel)
+    os.makedirs(os.path.dirname(p) or base, exist_ok=True)
+    with open(p, "a", encoding="utf-8", newline="\n") as f:
+        f.write(json.dumps(rec) + "\n")
+    return rel
 
 
 def cmd_for_os(c, root):
@@ -1315,7 +1343,7 @@ def salvage(root, t):
             raise SystemExit(f"error: worktree is on {cur}, not {t['branch']}; fix manually")
         if main_dirty(wt):
             git(["add", "-A"], wt)
-            git(["commit", "-m", f"WIP {t['id']} (salvaged by dispatcher)"], wt)
+            git(["commit", "-m", f"WIP {t['id']} (salvaged by dispatcher)"], wt, env={rules.COMMIT_ENV: "1"})
             note(t, "salvaged uncommitted WIP into a commit")
         ok, err = remove_worktree(root, wt)
         if not ok:
@@ -1716,7 +1744,7 @@ def cmd_release(a, root):
             changelog.write_text(os.path.join(root, f), new, eol)
         try:
             git(["add", "--"] + files, root)
-            git(["commit", "-q", "-m", f"chore(release): {version}", "--"] + files, root)
+            git(["commit", "-q", "-m", f"chore(release): {version}", "--"] + files, root, env={rules.COMMIT_ENV: "1"})
         except RuntimeError as e:  # e.g. a pre-commit hook said no: leave the checkout as it was
             for f, raw in snapshot.items():
                 with open(os.path.join(root, f), "wb") as fh:
@@ -1981,6 +2009,29 @@ def cmd_integrate(a, root):
     sys.exit(integrate.run(root, a.id.upper()))
 
 
+def cmd_record(a, root):
+    """Commit the user's own changes now, in the dispatcher's format (/dispatcher:commit)."""
+    import manual
+    manual.record(a, root)
+
+
+def cmd_submit(a, root):
+    """Hand the user's own changes to the pipeline as a task (/dispatcher:submit)."""
+    import manual
+    manual.submit(a, root)
+
+
+def cmd_hook(a, root):
+    import hook
+    getattr(hook, a.action)(root)
+
+
+def setup_hints(root, cfg):
+    """Session-start hints about this machine/clone: missing venvs, a hook the project uses."""
+    import hook
+    return venv_hints(root, cfg) + hook.hint(root, cfg)
+
+
 def cmd_usage(a, root):
     """Token usage per task and role from this checkout's Claude Code transcripts."""
     sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
@@ -2025,6 +2076,26 @@ def main():
                                                         help="critical issues: counts as a failed round")
     p = sp.add_parser("recap")
     p.add_argument("--why", action="store_true", help="critical/major fixes with their causes, by version")
+    p = sp.add_parser("record", help="commit the user's own changes in the dispatcher's format (/dispatcher:commit)")
+    p.add_argument("files", nargs="+", help="the files of this commit (their working-tree state is committed)")
+    p.add_argument("--title", required=True, help="commit subject without type(area), imperative")
+    p.add_argument("--type", default="feature", help=",".join(TASK_TYPES))
+    p.add_argument("--areas", help="comma-separated areas, first = commit scope")
+    p.add_argument("--desc", help="longer description for the board (default: the title)")
+    p.add_argument("--backlog", help="backlog entry this commit completes, e.g. B007 (removed)")
+    p.add_argument("--fragment", help="file with changelog lines (fragment format)")
+    p.add_argument("--rule-skip", action="append", help="'<rule>: <reason>' for a co-change rule that doesn't apply")
+    p.add_argument("--allow-locked", action="store_true", help="commit even though a running task holds a resource")
+    p.add_argument("--dry-run", action="store_true", help="run every check, commit nothing")
+    p = sp.add_parser("submit", help="move the user's own changes to a task branch and run the pipeline")
+    p.add_argument("desc", help="what the change does + the user's notes (Why, context) for the docs worker")
+    p.add_argument("--files", nargs="+", required=True)
+    p.add_argument("--title", required=True)
+    p.add_argument("--type", default="feature", help=",".join(TASK_TYPES))
+    p.add_argument("--areas"); p.add_argument("--claims"); p.add_argument("--backlog")
+    p.add_argument("--hard", action="store_true")
+    p = sp.add_parser("hook", help="the commit-msg hook in this clone")
+    p.add_argument("action", choices=["install", "uninstall", "status"])
     p = sp.add_parser("release", help="cut a release from the Unreleased changelog entries")
     p.add_argument("version", nargs="?", help="major|minor|patch or an exact version (default: suggested)")
     p.add_argument("--yes", action="store_true", help="do it (without: print the version and entries only)")

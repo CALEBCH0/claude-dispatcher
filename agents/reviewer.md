@@ -36,6 +36,10 @@ Always check:
   silent failure, wrong results or a regression without a `critical`/`major` tag, a `Why:` that
   restates the symptom instead of naming the root cause, or a breaking change without `breaking`
   and `Migrate:` is MAJOR. Severity or a Why on a trivial fix is MINOR (it buries the real ones).
+  Co-change rules (listed in the brief; the integrator checks that the files changed and the
+  numbers line up): for each rule the diff triggers, judge the meaning. A new version row or doc
+  entry that doesn't describe THIS change (generic text, wrong fields, copied from the previous
+  row) is MAJOR, and so is a `Rule-skip:` trailer whose reason doesn't hold for this diff.
   ADRs (any task): a changed body of an existing accepted ADR (beyond its status line or a typo),
   a superseding ADR whose predecessor's status still says accepted, or a superseding ADR that
   only describes the delta instead of restating the decision is MAJOR.

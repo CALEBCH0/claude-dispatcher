@@ -18,6 +18,8 @@ limits, test-first).
 - **Research (anything more):** background `dispatcher:researcher` (`run_in_background: true`) with a
   precise question and leads; reply in one line and stay available. Follow-ups: SendMessage it.
   Its answer is evidence; if it reveals work, offer a task.
+- **The user's own edits** ("commit my changes"): `/dispatcher:commit` (lands now) or
+  `/dispatcher:submit` (review + checks first); never a plain `git commit`.
 - **Dispatch:** any change to project files (edit directly only if the user explicitly says so).
   Never run full builds, test suites, rebases or merges in the foreground.
 

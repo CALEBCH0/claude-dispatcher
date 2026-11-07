@@ -29,7 +29,7 @@ def main():
         top = os.path.normpath(top)
         if not os.path.exists(os.path.join(top, ".claude", "dispatcher.json")) or d.is_worker_checkout(top):
             return
-        hints = d.venv_hints(top, d.load_config(top))
+        hints = d.setup_hints(top, d.load_config(top))
     except (Exception, SystemExit):
         return
 

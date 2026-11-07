@@ -17,8 +17,10 @@ output alone does not mean "ignored".
    Never regenerate it from the template. Leave `.claude/runtime/` (task state) untouched; if
    `dispatcher status` shows active tasks, warn that resource renames affect their claims.
    Also ask any step-3 settings question not yet answered (e.g. commit attribution when
-   `.claude/settings.json` has no `attribution` key) and the step-2 `versioning` question when the
-   config has no `versioning` key at all (`null` means the user already declined), and run the nested-CLAUDE.md check from
+   `.claude/settings.json` has no `attribution` key), the step-2 `versioning` and `commit_hook`
+   questions when the config lacks that key (`null`/`false` means the user already declined; with
+   `commit_hook: true`, run `dispatcher hook install` to refresh this clone's copy), the step-2
+   co-change rules scan (propose only rules not already in `documentation.rules`), and run the nested-CLAUDE.md check from
    step 1 (new nested files missing from `design_docs`/resources; split suggestion if the root
    file has grown), and the CLAUDE.md conflicts check from step 1: offer to move dispatcher
    rules found in CLAUDE.md (workflow, delegation, commit/merge rules) into `.claude/dispatcher.md`,
@@ -128,6 +130,22 @@ output alone does not mean "ignored".
      or other extensions that also match code/config). Check each path with
      `git check-ignore -q`; if the history file or changelog would be ignored, propose a tracked
      location instead (e.g. `docs/history.jsonl`).
+   - `documentation.rules` (co-change rules): look in CLAUDE.md (root and nested), `.claude/dispatcher.md`
+     and the design docs for instructions of the form "when you change X, also update Y" (schema ->
+     version constant + version table, API -> API docs, a registry -> its docs). Offer each as a rule:
+     `{"name", "when": [patterns], "update": [patterns], "why", "checks": [...]}`; checks: `increment`
+     (a regex with a (group) around a number that must go up by exactly 1, `as` names it),
+     `added_line` (a new line in `file` must match; `{name}` = an `as` value, `{task}` = the task
+     ID), `immutable` (existing files under a pattern never change, e.g. exported DB schemas). Read a
+     few lines of the real files to write the regexes, show the rule with an example of what passes,
+     and keep the prose in CLAUDE.md (people and other tools read it). Run `dispatcher lint` after.
+     Version files and version tables are also exclusive resources (two tasks must not bump at once).
+   - `commit_hook` (ask once, `true`/`false`): install the commit-msg hook in this clone? It checks
+     every commit, including IDE/terminal ones: `type(area): summary` subjects, no direct changelog
+     edits, the co-change rules. On a yes, set `"commit_hook": true` and run `dispatcher hook install`;
+     if it reports an existing hook or core.hooksPath (husky, pre-commit), show the user the line it
+     printed to add there. Mention that hooks are per clone (`.git/hooks`); session start reminds
+     other clones of a project with `commit_hook: true` to install it.
    - `versioning` (optional; ask once, write `"versioning": null` on a no so update mode doesn't
      ask again): does the user want
      `dispatcher release` to cut versioned releases from the changelog? If so: `scheme` `semver`

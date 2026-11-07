@@ -11,12 +11,14 @@ Exit codes: 0 merged, 1 NEEDS_FIX, 2 not runnable, 3 merge blocked by the orches
 import json
 import locale
 import os
-import re
 import subprocess
 
 import changelog
 import dispatcher as d
+import rules
 import usage
+
+OWN = {rules.COMMIT_ENV: "1"}  # the integrator's commits are already checked; the hook lets them through
 
 
 def _fail(root, tid, msg, code=1, status="NEEDS_FIX"):
@@ -160,22 +162,12 @@ def _write_metadata(root, cfg, t):
 
     bid = t.get("backlog_item")
     if bid and doc.get("backlog"):
-        bp = os.path.join(wt, doc["backlog"])
-        if os.path.exists(bp):
-            with open(bp, encoding="utf-8") as f:
-                lines = f.read().splitlines(keepends=True)
-            entry = re.compile(r"^\s*[-*]\s*\*\*" + re.escape(bid) + r"\*\*")
-            kept = [l for l in lines if not entry.match(l)]
-            if len(kept) < len(lines):
-                with open(bp, "w", encoding="utf-8", newline="") as f:
-                    f.write("".join(kept))
-                touched.append(doc["backlog"])
-                docs.append(doc["backlog"])
-                did.append(f"remove backlog {bid}")
-            else:
-                notes.append(f"backlog entry {bid} not found in {doc['backlog']}; nothing removed")
+        if d.remove_backlog_entry(os.path.join(wt, doc["backlog"]), bid):
+            touched.append(doc["backlog"])
+            docs.append(doc["backlog"])
+            did.append(f"remove backlog {bid}")
         else:
-            notes.append(f"backlog file {doc['backlog']} missing; {bid} not removed")
+            notes.append(f"backlog entry {bid} not found in {doc['backlog']}; nothing removed")
 
     if doc.get("history"):
         if _ignored(wt, doc["history"]):
@@ -188,7 +180,9 @@ def _write_metadata(root, cfg, t):
                    # squashed commits get new hashes; find the task's commit via `git log --grep "Task: <ID>"`
                    "commits": commits if cfg["merge_style"] == "commits" else None,
                    "docs": sorted(set(docs)), "backlog": bid,
-                   "mergedAt": d.now(), "target": t["target"]}
+                   "mergedAt": d.now(), "target": t["target"], "origin": t.get("origin", "dispatch")}
+            if t.get("rule_skips"):
+                rec["rule_skips"] = t["rule_skips"]
             try:  # transcripts expire; the history keeps what the task cost
                 rec["usage"] = usage.task_summary(root, tid)
             except Exception as e:  # a transcript format change must never block a merge
@@ -203,7 +197,7 @@ def _write_metadata(root, cfg, t):
     if not touched:
         return False, None
     d.git(["add", "--"] + touched, wt)
-    d.git(["commit", "-q", "-m", f"chore(changelog): {', '.join(did)}\n\n{d.commit_trailers(t)}"], wt)
+    d.git(["commit", "-q", "-m", f"chore(changelog): {', '.join(did)}\n\n{d.commit_trailers(t)}"], wt, env=OWN)
     t["_did"] = did  # summarized in the squashed commit body
     return True, None
 
@@ -222,7 +216,7 @@ def _squash(wt, t, target, meta):
         body.append(f"- {', '.join(t['_did'])}")
     msg = d.commit_subject(t) + "\n\n" + ("\n".join(body) + "\n\n" if body else "") + d.commit_trailers(t)
     d.git(["reset", "-q", "--soft", onto], wt)
-    d.git(["commit", "-q", "-m", msg], wt)
+    d.git(["commit", "-q", "-m", msg], wt, env=OWN)
 
 
 def _fast_forward(root, branch, target):
@@ -273,6 +267,11 @@ def run(root, tid):
         prot = _protected_edits(root, cfg, t)
         if prot:
             return _fail(root, tid, f"edited integrator-owned files {prot}; use the changelog fragment instead")
+        skips = rules.rule_skips(d.git(["log", "--format=%B", f"{target}..HEAD"], wt).stdout)
+        broken, fired = rules.evaluate(cfg["documentation"]["rules"], rules.RangeDiff(wt, target), tid, skips)
+        if broken:
+            return _fail(root, tid, "co-change rules: " + "; ".join(broken))
+        t["rule_skips"] = {k: v for k, v in skips.items() if k in fired}
         if t.get("tdd"):
             err = _tdd_gate(root, cfg, t, wt)
             if err:
