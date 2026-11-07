@@ -25,6 +25,27 @@ date-based IDs.
 
 - Revisit when: history.jsonl lookups by task ID become common across machines.
 
+## Local-only backlog and ideas
+In a shared repo the user may not want dispatcher bookkeeping pushed: keep the backlog and
+ideas in `.claude/backlog.md` / `.claude/ideas.md`, ignored through `.git/info/exclude` (not
+`.gitignore`, which is itself a shared commit). Today that silently breaks: `--type backlog`/`idea`
+workers write into a worktree where the ignored file doesn't exist, so the entry is lost; the
+integrator looks for the backlog in the worktree (`scripts/integrate.py:205`), so "do B007" leaves
+the entry; listing the file in `.worktreeinclude` makes it worse (removal in the copy, then
+`git add` of an ignored path fails the merge). Fix when a doc path is `git check-ignore`d:
+- Recording: the orchestrator writes directly in the main checkout instead of dispatching;
+  `dispatcher backlog add "<entry>"` assigns the next B number in code.
+- Merge: remove the B### line from the main checkout's file, outside the metadata commit.
+- Commits: drop the `Backlog: B007` trailer, so pushed history has no IDs teammates can't resolve.
+- Init: ask "shared or local?" for backlog and ideas, and check the chosen paths are ignored.
+
+- Why it may help: no backlog churn, conflicts or B-number collisions in a team repo; recording
+  costs a file edit instead of a worker spawn.
+- Concerns: local files have no backup, history or cross-machine copy (a small private repo for
+  `.claude/` notes covers it); committed docs that link to them (ADRs, plans) go dead, so ideas an
+  ADR depends on belong in the ADR itself, or in a still-committed IDEAS.
+- Revisit when: the dispatcher is used in a repo shared with people who don't use it.
+
 ## From the Ruflo study (deferred from v0.13.0)
 Evidence and file references: `docs/research/ruflo-2026-10.md`.
 
