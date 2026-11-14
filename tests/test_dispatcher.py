@@ -673,6 +673,37 @@ class TestFirst(Base):
 
 
 class Notes(Base):
+    def test_reviewer_rules_are_embedded_uncapped(self):
+        rules = "Search existing validators before adding one.\n" * 50 + "FINAL REVIEW RULE"
+        write(os.path.join(self.root, ".claude", "dispatcher.md"),
+              "## Workers\nWorker guidance.\n\n## Reviewers\n" + rules +
+              "\n\n## Orchestrator\nPRIVATE RULE\n")
+        self.cli("dispatch", "x")
+        brief = self.cli("brief", "T001")
+        self.assertIn("## Reviewer rules (workers self-check; reviewers enforce)\n" + rules, brief)
+        self.assertIn("Worker guidance.", brief)
+        self.assertNotIn("PRIVATE RULE", brief)
+        self.assertNotIn("[truncated:", brief)
+
+    def test_no_reviewer_section_means_no_reviewer_rules_in_brief(self):
+        for notes in (None, "## Workers\nWorker guidance.\n", "## Reviewers\n\n## Workers\nGuidance."):
+            with self.subTest(notes=notes):
+                if notes is not None:
+                    write(os.path.join(self.root, ".claude", "dispatcher.md"), notes)
+                tid = new_id(self.cli("dispatch", "x"))
+                self.assertNotIn("## Reviewer rules", self.cli("brief", tid))
+
+    def test_worker_notes_keep_the_800_character_cap(self):
+        workers = "w" * 800 + "WORKER TAIL MUST BE OMITTED"
+        write(os.path.join(self.root, ".claude", "dispatcher.md"),
+              "## Workers\n" + workers + "\n\n## Reviewers\nReviewer guidance.")
+        self.cli("dispatch", "x")
+        brief = self.cli("brief", "T001")
+        self.assertIn("w" * 800 + "\n[truncated: read .claude/dispatcher.md]", brief)
+        self.assertNotIn("WORKER TAIL MUST BE OMITTED", brief)
+        self.assertIn("## Reviewer rules", brief)
+        self.assertIn("Reviewer guidance.", brief)
+
     def test_session_gets_all_notes_workers_get_their_section(self):
         write(os.path.join(self.root, ".claude", "dispatcher.md"),
               "Orchestrator rule ZETA.\n\n## Workers\nWorker rule OMEGA.\n")
