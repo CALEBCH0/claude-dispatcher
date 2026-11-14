@@ -74,6 +74,9 @@ Commands print a `next:` block; act on it instead of running `dispatcher next` a
   line. Exit 3 (this checkout dirty) -> tell the user what to commit/stash; it stays READY.
 
 ## Rules
+- `.claude/dispatcher.md`: briefs embed `## Workers` capped at 800 chars and `## Reviewers`
+  uncapped under **Reviewer rules**. Workers self-check each rule; reviewers enforce each rule
+  and report `REUSE` evidence (see agents/reviewer.md).
 - Locks are held until merge (DONE). Never start a task `start` refused.
 - Never push, force-push, delete branches with unmerged work, or cancel tasks with work without
   asking; `dispatcher set <ID> status=CANCELLED` only on request.

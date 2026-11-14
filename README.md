@@ -254,8 +254,13 @@ git worktree add ../proj-ml v1-ml     # then start Claude in ../proj-ml
 ## Project notes: `.claude/dispatcher.md`
 Rules for how the dispatcher works in this project live here, not in CLAUDE.md, which other tools
 and people read too. The session-start hook adds the file after the protocol, capped at 1500 chars,
-with a heading saying it takes precedence over CLAUDE.md for dispatcher matters. Only its
-`## Workers` section (capped at 800) goes into worker briefs. `/dispatcher:init` puts its overrides
+with a heading saying it takes precedence over CLAUDE.md for dispatcher matters. Its
+`## Workers` section goes into task briefs, capped at 800 chars. Its optional `## Reviewers`
+section goes into the same briefs **uncapped**, under `## Reviewer rules (workers self-check;
+reviewers enforce)`, so both workers and reviewers receive the project rules. Workers self-check
+each rule before DONE and note known failures; reviewers check each rule. Reviewers also report
+`REUSE`: search scope, related code, and reasons to reuse it or keep significant additions separate.
+Missing or empty reviewer rules add no section. `/dispatcher:init` puts its overrides
 for conflicting CLAUDE.md instructions here instead of editing CLAUDE.md. `status` shows the file.
 
 ## Gates

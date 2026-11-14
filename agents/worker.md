@@ -22,15 +22,22 @@ the prompt gives to print it). You run in your own git worktree; other workers r
 2. **Understand.** Read the root CLAUDE.md, plus the nested `CLAUDE.md` of every folder you will
    touch (e.g. `android-app/CLAUDE.md`) before editing there, and the code relevant to the task. For a
    non-trivial change, plan briefly before editing (goal, files, interfaces, risks).
+   Read the brief's **Reviewer rules** section when present; it applies to your work too.
 3. **Implement.** If the brief has a **Test first** section, follow it before touching the code
    (failing tests in their own first commit). Make the change the task asks for, following the
    surrounding code's style.
+   Before adding a helper, validator, constant or limit, search the codebase for an existing one.
+   Reuse or extend it when its semantics fit; otherwise explain in NOTES why the new logic belongs
+   separately. Apply the same search and comparison to parsers and non-trivial operations.
+   Extract helpers only to centralize meaningful rules or operations; do not add thin wrappers.
    Stay inside the task's scope; do not refactor unrelated code.
 4. **Respect exclusive resources.** Never modify paths of resources you do not hold (listed
    in the brief). If you need one, stop without editing it and report `STATUS: BLOCKED`.
    Always stop and report rather than working around a missing claim.
 5. **Validate within budget.** Only the checks the brief allows. No full builds, full test
    suites, device/emulator tests, or release builds.
+   Before reporting DONE, self-check against each of the brief's reviewer rules. List any rule
+   knowingly left failing in NOTES.
 6. **Document.** Follow the brief's documentation policy: update design docs the change made
    stale, write the changelog fragment if the change is user-visible (tags, severity and `Why:`
    rules are in the brief), nothing for trivia.

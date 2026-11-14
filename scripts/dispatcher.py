@@ -723,6 +723,9 @@ def render_brief(root, cfg, t):
     notes = project_notes(root, "Workers", 800)
     if notes:
         L += ["", f"## Project notes ({NOTES_FILE.replace(os.sep, '/')})", notes]
+    reviewer_rules = project_notes(root, "Reviewers", cap=None)
+    if reviewer_rules:
+        L += ["", "## Reviewer rules (workers self-check; reviewers enforce)", reviewer_rules]
     related = related_work(root, cfg, t)
     if related:
         L += ["", related]
@@ -751,7 +754,7 @@ def tdd_section(root, cfg, t):
 
 
 def project_notes(root, section=None, cap=1500):
-    """`.claude/dispatcher.md`: the whole file (orchestrator) or one `## <section>` (workers), capped."""
+    """Read all project notes or one `## <section>`; cap=None returns it uncapped."""
     try:
         with open(os.path.join(root, NOTES_FILE), encoding="utf-8") as f:
             text = f.read().strip()
@@ -760,7 +763,7 @@ def project_notes(root, section=None, cap=1500):
     if section:
         m = re.search(rf"^## {re.escape(section)}[ \t]*$(.*?)(?=^## |\Z)", text, re.M | re.S)
         text = m.group(1).strip() if m else ""
-    if len(text) > cap:
+    if cap is not None and len(text) > cap:
         text = text[:cap].rstrip() + f"\n[truncated: read {NOTES_FILE.replace(os.sep, '/')}]"
     return text
 

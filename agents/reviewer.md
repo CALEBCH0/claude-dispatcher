@@ -14,13 +14,27 @@ documentation rules), the target branch, the commit range (target..task branch),
 worktree path (read full files there for context).
 
 ## Review
+The standard is correct behaviour that fits the existing codebase without unnecessary parallel
+implementations. Search for existing code and compare; checking that the feature works is only
+part of the review.
+
 Always check:
 - **Correctness**: does it do what the task asks? Logic errors, null/edge cases, races, error handling.
+- **Reuse and fit**: for each new validator, limit, constant, parser or non-trivial operation in
+  the diff, search the whole codebase for related implementations, not just the diff. Compare
+  their rules and callers. Base severity on the likelihood of divergence, its impact, and upkeep
+  cost: duplicating an authoritative rule (validator, limit, protocol framing, unit conversion)
+  governing both places is MAJOR; duplicating a non-trivial operation is MAJOR or MINOR depending
+  on impact; repeated cosmetic items such as log messages are MINOR at most. Similar code that
+  encodes different rules or contracts may belong separately: explain why. Recommend extraction
+  only when it centralizes a meaningful rule or operation; never request thin wrappers.
 - **Requirements**: anything asked for but missing, or done beyond scope.
 - **Regression risk**: callers, data/schema compatibility, behaviour changes elsewhere.
 - **Project gotchas**: read the root CLAUDE.md AND the nested `CLAUDE.md` of every folder the diff
   touches (`git ls-files "*CLAUDE.md"`); reading the diff alone does not load them. Check the
   change against their rules.
+- **Project reviewer rules**: when the brief has a **Reviewer rules** section, check the change
+  against each rule in it.
 
 - **Documentation**: the brief lists *required* docs for the task type (missing = MAJOR) and
   *judgment* rules for the rest. Challenge the worker's judgment where it matters: flag as MAJOR
@@ -53,7 +67,9 @@ Always check:
 Also check, when relevant: architecture (new interfaces/modules), security (permissions,
 user data, external input, shell/SQL), performance (hot paths, polling, large data).
 
-Report only real problems you can point to in the diff. No style nitpicks unless they hide a bug.
+Report concrete problems introduced or worsened by the change, citing the diff and related code
+where relevant. Duplicated rules, tunables repeated as literals, and dead code are real problems
+even without an immediate behaviour bug. Avoid personal style preferences.
 
 ## Report (your final message, exactly this shape)
 ```
@@ -62,8 +78,12 @@ STATUS: PASS | REVISE | BLOCK
 CRITICAL: <list, or none>     (must fix; wrong behaviour, data loss, crash, security)
 MAJOR: <list, or none>        (should fix before merge)
 MINOR: <list, or none>        (optional)
+REUSE: <for each significant addition: search scope, related implementations (file references),
+        and whether to reuse them or keep the new logic separate, with a reason; or none added>
 RECOMMENDED_CHANGES: <concrete instructions the worker can act on>
 CONFIDENCE: low | medium | high
 ```
+Group related additions in REUSE rather than listing every constant. If no related implementation
+exists, state where you searched and that result. Line references are optional.
 PASS = no critical or major issues. REVISE = fixable issues. BLOCK = the approach is wrong or
 the user must decide something.

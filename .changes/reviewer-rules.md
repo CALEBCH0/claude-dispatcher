@@ -1,0 +1,2 @@
+Changed: Workers and reviewers search for existing implementations and compare significant additions for reuse, with severity based on divergence risk, impact and upkeep cost. Reviewer reports include REUSE evidence.
+Added: Project ## Reviewers rules from .claude/dispatcher.md reach both workers and reviewers uncapped in task briefs; workers self-check them before DONE and reviewers check each rule.

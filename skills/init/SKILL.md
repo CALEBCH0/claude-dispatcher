@@ -47,7 +47,10 @@ output alone does not mean "ignored".
    dispatcher notes; loaded at every session start after the protocol, capped at 1500 chars, and
    taking precedence over CLAUDE.md for how the dispatcher works), e.g. "Ignore CLAUDE.md's 'commit
    after each change': the integrator commits." Lines for workers go under a `## Workers` heading;
-   only that section reaches their briefs. Propose the file's content with the rest in step 5. In
+   that section reaches task briefs capped at 800 chars. Project review rules go under
+   `## Reviewers`, delivered uncapped in the same briefs to both workers (self-check) and reviewers
+   (enforce), under `## Reviewer rules (workers self-check; reviewers enforce)`. Propose the file's
+   content with the rest in step 5. In
    update mode, offer to move dispatcher-specific rules found in CLAUDE.md there (as a
    `--type docs` task for the CLAUDE.md side). Stale facts: offer a `--type docs` task.
 
