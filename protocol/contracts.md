@@ -60,6 +60,9 @@ def name(param: Type, ...) -> ReturnType:
 
 Examples (optional): only cases the descriptions don't settle.
 Faking it in callers' tests: how (e.g. monkeypatch X to return Y). Fakes go in test files only.
+  It must work while the implementer's new modules and names don't exist yet: a top-level import
+  of them fails when tests are collected. Name the seam (the function passed in, or imported inside
+  the function that uses it), or use `--stubs`.
 Left to the implementer: what is NOT fixed (helpers, internals, log format).
 ````
 
@@ -70,8 +73,9 @@ generated from it by the implementing worker.
 1. `dispatcher new` each task (not `dispatch`: contracts must exist before workers start).
    Callers: `--after <implementer>`.
 2. Write each contract to a file; `dispatcher contract add <file> --implementer T012 --callers T013`.
-   Add `--stubs` when callers' fast checks (typecheck/compile) would fail on the missing names
-   (typed or compiled code; not Python).
+   Add `--stubs` when callers can't load without the missing names: typed or compiled code, or
+   Python that must import a new module or name at module level.
+   The contract itself makes each caller merge after the implementer; no `--after` needed.
 3. Act on `next` (START lines). With `--stubs`, callers wait until the implementer reports
    `STATUS: STUBS`: run `dispatcher stubs-done <ID> --commit <STUBS hash> --agent <agent id>
    --worktree <WORKTREE>`, then act on its output (it resumes the implementer and starts callers).
@@ -80,6 +84,14 @@ A chain (T012 <- T013 <- T014) is one contract per link; each caller is `--after
 ## Changing a contract
 A worker reports `BLOCKED`, `NEEDS: contract` with the change it needs, or the user changes the
 design. Show the user the change; on OK write the new block to a file and run `dispatcher contract
-set C1 <file>`. Act on what it prints: `MESSAGE-WORKER <ID>: <msg>` = SendMessage the worker you
-spawned for that task; `RESUME-WORKER` / `RESPAWN` as usual.
+set C1 <file>` (refused while an affected task is integrating: retry after). Act on what it prints:
+`MESSAGE-WORKER <ID>: <msg>` = SendMessage the worker you spawned for that task; `RESUME-WORKER` /
+`RESPAWN` as usual. A task sent back this way is reviewed again in a new round: record verdicts
+with `dispatcher review <ID> <verdict> --round <ROUND from the report>`; an older round's verdict is
+refused, so ignore it.
+
+## Dropping a contract link
+A caller merges after its contract's implementer until `dispatcher contract detach C1 T013`
+(editing `after=` doesn't remove it). Use it when the implementer was cancelled and the user
+wants the caller to go on without it.
 `dispatcher contract show [C1]` lists contracts (or prints one).

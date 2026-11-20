@@ -293,7 +293,10 @@ for conflicting CLAUDE.md instructions here instead of editing CLAUDE.md. `statu
   `start <ID> --force` lets the upstream through. In confirm mode, approval waits only for linked
   tasks being worked on, never for queued or blocked ones. A contract (`dispatcher contract add <file> --implementer T012 --callers T013`) is the
   signatures T012 implements and T013 calls, with every input and output described; both briefs
-  carry it, and `contract set` sends a change to running workers and sends finished ones back. For
+  carry it, and `contract set` sends a change to running workers and sends finished ones back
+  (their briefs are rewritten first). A contract makes its callers merge after the implementer by
+  itself; only `contract detach C1 T013` removes that. Review rounds are numbered, so a verdict from
+  before a change is refused (`review <ID> <verdict> --round N`). For
   typed code, `--stubs` makes T012 commit empty stubs first (`STATUS: STUBS`, `dispatcher
   stubs-done`); T013 starts from that commit, and the integrator drops it with `git rebase --onto`
   once T012 is merged. The orchestrator shows the user a split before dispatching it

@@ -78,6 +78,7 @@ even without an immediate behaviour bug. Avoid personal style preferences.
 ## Report (your final message, exactly this shape)
 ```
 TASK: <task id>
+ROUND: <the review round from your prompt>
 STATUS: PASS | REVISE | BLOCK
 CRITICAL: <list, or none>     (must fix; wrong behaviour, data loss, crash, security)
 MAJOR: <list, or none>        (should fix before merge)
