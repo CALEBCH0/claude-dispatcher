@@ -83,6 +83,8 @@ generated from it by the implementing worker.
    unrelated stub commits (only a chain stacks them). Callers wait for stubs of the contract's
    current version; once the implementer has merged they start from the target without stubs.
    A test-first implementer commits stubs, then the failing tests, then the change.
+   In a chain (T013 calls T012's stubs and publishes its own), new T012 stubs move T013 first;
+   T013 reports `STATUS: STUBS` again, and only then do T013's callers move.
 A chain (T012 <- T013 <- T014) is one contract per link; each caller is `--after` only its own implementer.
 
 ## Changing a contract

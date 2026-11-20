@@ -484,7 +484,25 @@ def stub_waits(st, task):
             if mc and not is_ancestor(st.root, mc, c["stub_commit"]):
                 why.append(f"{c['id']} stubs predate {dep}'s merge; waits for {c['implementer']} to merge, "
                            "then starts from the target")
+    if not why:
+        _, reason = stub_line(st, task)
+        if reason:
+            why.append(reason)
     return why
+
+
+def stub_line(st, t):
+    """(the stub commit a caller starts from, why it can't). The newest of its live stub contracts'
+    commits must contain all the others; after a chain member republished its stubs and the next
+    one hasn't yet, it doesn't."""
+    shas = sorted({c["stub_commit"] for c in live_stub_contracts(st, t["id"]) if c.get("stub_commit")})
+    for s in shas:
+        if all(is_ancestor(st.root, o, s) for o in shas):
+            return s, None
+    if not shas:
+        return None, None
+    return None, (f"stubs of {', '.join(c['id'] for c in live_stub_contracts(st, t['id']))} are not in one line "
+                  "yet; waits until the implementer in the middle of the chain reports its moved stubs")
 
 
 def stub_chain(st, tid, seen=None):
@@ -701,10 +719,12 @@ def cmd_new(a, root):
                       f"merges and --after gains nothing; use --depends {x}")
 
 
-def check_depends(st, tid, deps, after=()):
+def check_depends(st, tid, deps, after=(), check=("depends", "after")):
     """`--depends` and `--after` targets must be tasks on this board that can still finish, and the
-    two kinds of link together must not loop back (an `--after` loop would wait at READY forever)."""
-    for flag, ids in (("--depends", deps), ("--after", after)):
+    two kinds of link together must not loop back (an `--after` loop would wait at READY forever).
+    `check`: the lists being set; an unchanged list may still name a cancelled task (the user is
+    removing those one list at a time)."""
+    for flag, ids in (("--depends", deps if "depends" in check else ()), ("--after", after if "after" in check else ())):
         for dep in ids:
             d = st.tasks.get(dep)
             if dep == tid:
@@ -828,14 +848,10 @@ def cmd_start(a, root):
 def stub_start(root, st, t):
     """The stub commit a caller of `--stubs` contracts starts from: the newest one, which must
     contain the others (a chain T012 -> T013 -> T014 stacks them; unrelated ones can't combine)."""
-    shas = sorted({c["stub_commit"] for c in live_stub_contracts(st, t["id"])})
-    for s in shas:
-        if all(is_ancestor(root, o, s) for o in shas):
-            return s
-    if shas:
-        raise SystemExit(f"error: {t['id']} calls stub contracts whose stub commits are not in one line "
-                         f"({', '.join(x[:10] for x in shas)}); it can start from only one of them")
-    return None
+    sha, reason = stub_line(st, t)
+    if reason:
+        raise SystemExit(f"error: {t['id']}: {reason}")
+    return sha
 
 
 def cmd_brief(a, root):
@@ -1306,12 +1322,12 @@ def cmd_set(a, root):
                 note(t, f"tdd={'on' if t['tdd'] else 'off'}")
             elif k == "depends":
                 deps = [x.strip().upper() for x in v.split(",") if x.strip()]
-                check_depends(st, t["id"], deps, t.get("after") or [])
+                check_depends(st, t["id"], deps, t.get("after") or [], check=("depends",))
                 t["depends_on"] = deps
                 note(t, f"depends={','.join(deps) or '-'}")
             elif k == "after":
                 after = [x.strip().upper() for x in v.split(",") if x.strip()]
-                check_depends(st, t["id"], t.get("depends_on") or [], after)
+                check_depends(st, t["id"], t.get("depends_on") or [], after, check=("after",))
                 t["after"] = after
                 note(t, f"after={','.join(after) or '-'}")
             else:
@@ -1397,7 +1413,7 @@ def cmd_contract(a, root):
                                      "add the contract before starting its callers")
             for x in callers:
                 t = st.tasks[x]
-                check_depends(st, x, t.get("depends_on") or [], merge_after(st, x) + [impl["id"]])
+                check_depends(st, x, t.get("depends_on") or [], merge_after(st, x) + [impl["id"]], check=())
                 if impl["id"] not in merge_after(st, x) + (t.get("depends_on") or []):
                     out.append(f"{x} now merges after {impl['id']} (it calls the contract)")
             n = st.data.get("next_contract", 1)
@@ -1479,7 +1495,7 @@ def cmd_contract(a, root):
         else:
             raise SystemExit(f"error: unknown action {a.action}")
     print("\n".join(out))
-    print_next(root)
+    print_next(root, out=out)
 
 
 def cmd_stubs_done(a, root):
@@ -1518,11 +1534,20 @@ def cmd_stubs_done(a, root):
                     continue
                 cur = actual_stub_base(root, u, u["branch"]) if branch_exists(root, u["branch"]) else None
                 cur = cur or u.get("stub_target") or u["stub_base"]
-                if c["implementer"] not in stub_chain(st, x) or cur == sha:
+                own = {old} | {h["commit"] for h in c["stub_history"]}
+                if cur == sha or cur not in own:
+                    # Sitting on another implementer's stub commit (a chain): rebasing from it here would
+                    # drop that implementer's stubs. That implementer moves first and republishes; this
+                    # caller then moves onto its new stub commit.
                     continue
                 u["stub_target"] = sha  # stub_base stays what the branch really has until it moves
                 fix = (f"{c['id']} stubs moved to {sha[:10]}: in your worktree run `git rebase --onto {sha} {cur}`, "
                        f"then make your code match {c['id']} v{c['version']}")
+                theirs = [d["id"] for d in contracts_of(st, x, "implementer") if d.get("stubs") and d.get("stub_commit")]
+                if theirs:
+                    fix += (f". Your own stub commit for {', '.join(theirs)} moved with it: report `STATUS: STUBS` "
+                            "again with its new hash (`git log --format=%H --grep 'stubs for C'`) before going on, "
+                            "so the callers that start from it move too")
                 note(u, "FIX: " + fix)
                 write_brief(root, load_config(root), u, st)
                 if u["status"] in ("RUNNING", "BLOCKED"):
@@ -1653,8 +1678,9 @@ def cmd_worker_done(a, root):
         if a.orig_branch:
             t["orig_branch"] = a.orig_branch
         note(t, f"worker {a.agent} done")
-        moved = t.get("stub_target")
+        moved, counts = t.get("stub_target"), True
         if moved and not is_ancestor(t["worktree"], moved, "HEAD"):
+            counts = False  # the orchestrator moved the stubs; the worker did nothing wrong
             ok, msg = False, (f"your branch is not on the new stub commit {moved[:10]} yet: run `git rebase --onto "
                               f"{moved} {t['stub_base']}` in your worktree, make your code match the contract, "
                               "commit, and report DONE again")
@@ -1670,7 +1696,8 @@ def cmd_worker_done(a, root):
         if not ok:
             set_status(t, "NEEDS_FIX", msg)
             note(t, "FIX: " + msg)
-            out = [f"CONFLICT {t['id']}: {msg}"] + after_failure(cfg, t, msg, paused=bool(st.data.get("paused")))
+            out = [f"CONFLICT {t['id']}: {msg}"] + after_failure(cfg, t, msg, count=counts,
+                                                               paused=bool(st.data.get("paused")))
         elif t["qc"]:
             set_status(t, "REVIEW")
             t["reviewer"] = None
@@ -1858,7 +1885,8 @@ def next_lines(root, cfg, skip=None):
     suggestion, mail marked as seen), never on the common path. `skip`: the task an event command
     just handled (its own output already says what to do; repeating it would spawn twice)."""
     with State(root, write=False) as st:
-        ts = sorted((t for t in st.tasks.values() if t["id"] != skip), key=lambda t: t["id"])
+        skip = {skip} if isinstance(skip, str) else set(skip or ())
+        ts = sorted((t for t in st.tasks.values() if t["id"] not in skip), key=lambda t: t["id"])
         integrating = [t for t in ts if t["status"] == "INTEGRATING"]
         paused, confirm = st.data.get("paused"), cfg["integration"] == "confirm"
         lines = [f"PAUSED ({paused['reason']}, since {paused['since']}): spawn nothing; run `dispatcher "
@@ -1997,7 +2025,11 @@ def approval_lines(root, st):
 def print_next(root, tid=None, out=()):
     """The `next:` block after an event command. If the command's own output already told the
     orchestrator to spawn/resume for `tid`, leave that task out so it isn't acted on twice."""
-    skip = tid if any(l.startswith(("SPAWN", "RESUME-WORKER", "RESPAWN")) for l in out) else None
+    skip = set()
+    for l in out:
+        if l.startswith(("SPAWN", "RESUME-WORKER", "RESPAWN", "MESSAGE-WORKER")):
+            m = re.search(r"\b(T\d{3,})\b", l)
+            skip.add(m.group(1) if m else tid)
     print("next:")
     print("\n".join(next_lines(root, load_config(root), skip)) or "nothing to do")
 
@@ -2153,6 +2185,8 @@ def cmd_dispatch(a, root):
     with contextlib.redirect_stdout(buf):
         cmd_new(a, root)
     tid = buf.getvalue().split()[0]
+    for line in buf.getvalue().splitlines()[1:]:
+        print(line)  # warnings, e.g. a lock shared with an --after task
     a.id = tid
     buf = io.StringIO()
     with contextlib.redirect_stdout(buf):
