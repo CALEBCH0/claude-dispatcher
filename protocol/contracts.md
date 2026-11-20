@@ -79,6 +79,10 @@ generated from it by the implementing worker.
 3. Act on `next` (START lines). With `--stubs`, callers wait until the implementer reports
    `STATUS: STUBS`: run `dispatcher stubs-done <ID> --commit <STUBS hash> --agent <agent id>
    --worktree <WORKTREE>`, then act on its output (it resumes the implementer and starts callers).
+   `--stubs` is refused once the implementer has started, and when a caller would need two
+   unrelated stub commits (only a chain stacks them). Callers wait for stubs of the contract's
+   current version; once the implementer has merged they start from the target without stubs.
+   A test-first implementer commits stubs, then the failing tests, then the change.
 A chain (T012 <- T013 <- T014) is one contract per link; each caller is `--after` only its own implementer.
 
 ## Changing a contract

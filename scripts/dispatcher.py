@@ -464,6 +464,48 @@ def capacity(cfg, resource):
     return int(cfg["exclusive_resources"].get(resource, {}).get("capacity", 1))
 
 
+def live_stub_contracts(st, tid):
+    """Stub contracts `tid` calls whose implementer hasn't merged. Once it has, the real code is on
+    the target and callers start from there, without stubs."""
+    return [c for c in contracts_of(st, tid, "caller")
+            if c.get("stubs") and st.tasks.get(c["implementer"], {}).get("status") != "DONE"]
+
+
+def stub_waits(st, task):
+    """Why a caller of stub contracts can't start yet: no stubs for the contract's current version,
+    or stubs older than a `--depends` task's merge (starting there would hide that work)."""
+    why = []
+    for c in live_stub_contracts(st, task["id"]):
+        if not c.get("stub_commit") or c.get("stub_version", 1) != c["version"]:
+            why.append(f"waiting for {c['id']} v{c['version']} stubs from {c['implementer']}")
+            continue
+        for dep in task.get("depends_on") or []:
+            mc = st.tasks.get(dep, {}).get("merged_commit")
+            if mc and not is_ancestor(st.root, mc, c["stub_commit"]):
+                why.append(f"{c['id']} stubs predate {dep}'s merge; waits for {c['implementer']} to merge, "
+                           "then starts from the target")
+    return why
+
+
+def stub_chain(st, tid, seen=None):
+    """Implementers whose stub commits a task's start commit contains (it starts from the newest)."""
+    seen = set() if seen is None else seen
+    for c in contracts_of(st, tid, "caller"):
+        if c.get("stubs") and c["implementer"] not in seen:
+            seen.add(c["implementer"])
+            stub_chain(st, c["implementer"], seen)
+    return seen
+
+
+def actual_stub_base(cwd, t, ref):
+    """The stub commit the task's branch really sits on: the one it was asked to move to if it has
+    moved, else the one it started from. None once the stubs were rebased away."""
+    for cand in (t.get("stub_target"), t.get("stub_base")):
+        if cand and is_ancestor(cwd, cand, ref):
+            return cand
+    return None
+
+
 def merge_after(st, tid):
     """Tasks `tid` merges after: its `--after` links plus the implementer of every contract it
     calls. A contract keeps that order by itself, so editing `after=` can't drop it; only
@@ -532,9 +574,7 @@ def blockers(st, cfg, task, force_locks=False):
         d = st.tasks.get(dep)
         if not d or d["status"] != "DONE":
             why.append(f"depends on {dep} ({d['status'] if d else 'missing'})")
-    for c in contracts_of(st, task["id"], "caller"):
-        if c.get("stubs") and not c.get("stub_commit"):
-            why.append(f"waiting for {c['id']} stubs from {c['implementer']}")
+    why += stub_waits(st, task)
     for res in [] if force_locks else task["claims"]:
         c = lock_conflict(st, cfg, task, res)
         if c:
@@ -573,10 +613,10 @@ def is_ancestor(cwd, a, b):
 def range_base(root, t, ref=None):
     """Where the task's own commits start: normally the target; for a task started from another
     task's stub commit, that commit (until the integrator rebases the stubs away)."""
-    sb, ref = t.get("stub_base"), ref or t["branch"]
-    if sb and (is_ancestor(root, sb, ref) or not branch_exists(root, ref)):  # no branch yet: it starts there
-        return sb
-    return t["target"]
+    ref = ref or t["branch"]
+    if t.get("stub_base") and not branch_exists(root, ref):  # no branch yet: it starts there
+        return t["stub_base"]
+    return actual_stub_base(root, t, ref) or t["target"]
 
 
 def resolve_target(root, cfg):
@@ -788,7 +828,7 @@ def cmd_start(a, root):
 def stub_start(root, st, t):
     """The stub commit a caller of `--stubs` contracts starts from: the newest one, which must
     contain the others (a chain T012 -> T013 -> T014 stacks them; unrelated ones can't combine)."""
-    shas = sorted({c["stub_commit"] for c in contracts_of(st, t["id"], "caller") if c.get("stubs")})
+    shas = sorted({c["stub_commit"] for c in live_stub_contracts(st, t["id"])})
     for s in shas:
         if all(is_ancestor(root, o, s) for o in shas):
             return s
@@ -853,7 +893,8 @@ def render_brief(root, cfg, t, st=None):
     L.append("Do NOT run full builds, full test suites, lint-all, device/emulator tests, or release builds. "
              "The integrator does that.")
     if t.get("tdd"):
-        L += ["", tdd_section(root, cfg, t)]
+        stub_first = st is not None and any(c.get("stubs") for c in contracts_of(st, t["id"], "implementer"))
+        L += ["", tdd_section(root, cfg, t, stub_first)]
     L += ["", doc_policy(cfg, t)]
     notes = project_notes(root, "Workers", 800)
     if notes:
@@ -891,7 +932,9 @@ def contract_sections(root, st, t):
                      "error (`raise NotImplementedError`, `throw new Error(\"not implemented\")`, `todo!()`). "
                      f"Commit it as `chore(<area>): stubs for {c['id']}`, run the brief's checks, then STOP and "
                      "report `STATUS: STUBS` with `STUBS: <full hash of that commit>`. You will be resumed to "
-                     "write the real code. Never rewrite that commit later.")
+                     "write the real code. Never rewrite that commit later."
+                     + (" This task is test-first: the failing-tests commit comes right after the stub commit, "
+                        "then the change." if t.get("tdd") else ""))
         L += ["", c["text"].strip()]
     for c in contracts_of(st, t["id"], "caller"):
         impl = st.tasks.get(c["implementer"], {})
@@ -911,12 +954,13 @@ def contract_sections(root, st, t):
     if t.get("stub_base") and t.get("branch") and range_base(root, t) != t["target"]:
         L += ["", "## Stub base",
               f"Your branch starts from {t['stub_base'][:10]}, a stub commit made by another task. Never edit, "
-              f"rewrite or revert the files it added, and never rebase onto `{t['target']}` yourself: the "
-              "integrator drops the stub commits once the real code is merged."]
+              f"rewrite or revert the files it added, and never rebase onto `{t['target']}` yourself unless a "
+              "fix request gives you the exact `git rebase --onto` command: the integrator drops the stub "
+              "commits once the real code is merged."]
     return L
 
 
-def tdd_section(root, cfg, t):
+def tdd_section(root, cfg, t, stub_first=False):
     pats = ", ".join(f"`{x}`" for x in (cfg.get("tdd") or {}).get("test_paths", TEST_PATHS))
     c = cfg["commands"].get("test_files")
     run = (f"`{bash_form(cmd_for_os(c, root), os.path.join(root, c.get('cwd', '.')))}` with `{{files}}` = "
@@ -926,7 +970,8 @@ def tdd_section(root, cfg, t):
         "1. Before changing anything else, write tests that reproduce the bug or specify the new "
         f"behaviour, in files matching {pats}.",
         f"2. Run them with {run} and confirm they FAIL, for the reason the task describes.",
-        "3. Commit ONLY those test files, as the first commit on the branch: `test(<area>): <what they check>`.",
+        "3. Commit ONLY those test files, as the first commit on the branch"
+        + (" after your stub commit" if stub_first else "") + ": `test(<area>): <what they check>`.",
         "4. Then make the change and commit it. Never weaken, skip or delete those tests afterwards.",
         "The integrator re-runs them at your first commit and sends the task back if they pass there. "
         "If no meaningful automated test is possible, stop before editing and report `STATUS: BLOCKED`, "
@@ -1335,7 +1380,17 @@ def cmd_contract(a, root):
             for t in [impl] + [st.tasks[x] for x in callers]:
                 if t["status"] not in CONTRACT_OPEN:
                     raise SystemExit(f"error: {t['id']} is {t['status']}; contracts are added before its work is done")
+            if a.stubs and impl["status"] != "QUEUED":
+                raise SystemExit(f"error: --stubs: {impl['id']} already started; its first commit can no longer "
+                                 "be the stubs. Add the contract before starting it")
             if a.stubs:
+                for x in callers:
+                    for w in stub_chain(st, x):
+                        if w != impl["id"] and w not in stub_chain(st, impl["id"]) and impl["id"] not in stub_chain(st, w):
+                            raise SystemExit(
+                                f"error: --stubs: {x} would start from two unrelated stub commits ({w}'s and "
+                                f"{impl['id']}'s); a task can start from only one. Make one implementer call the "
+                                "other's stub contract first, or drop --stubs from one")
                 started = [x for x in callers if st.tasks[x]["status"] != "QUEUED"]
                 if started:
                     raise SystemExit(f"error: --stubs: {', '.join(started)} already started without the stubs; "
@@ -1448,17 +1503,25 @@ def cmd_stubs_done(a, root):
             t["worktree"] = os.path.normpath(a.worktree)
         out = []
         for c in mine:
-            old, c["stub_commit"] = c.get("stub_commit"), sha
+            old, c["stub_commit"], c["stub_version"] = c.get("stub_commit"), sha, c["version"]
+            c.setdefault("stub_history", []).append({"version": c["version"], "commit": sha, "at": now()})
+            # Nothing else may point at it once the implementer's branch is rebased or deleted:
+            # keep it from git gc while callers may still start from it.
+            git(["update-ref", f"refs/dispatcher/stubs/{c['id']}-v{c['version']}", sha], root, check=False)
             note(t, f"stub commit {sha[:10]} for {c['id']} v{c['version']}")
-            out.append(f"OK {t['id']}: stub commit {sha[:10]} recorded for {c['id']}")
+            out.append(f"OK {t['id']}: stub commit {sha[:10]} recorded for {c['id']} v{c['version']}")
             if not old or old == sha:
                 continue
             for x in c["callers"]:
                 u = st.tasks.get(x)
-                if not u or u["status"] in TERMINAL or u.get("stub_base") != old:
+                if not u or u["status"] in TERMINAL or not (u.get("stub_base") or u.get("stub_target")):
                     continue
-                u["stub_base"] = sha
-                fix = (f"{c['id']} stubs moved to {sha[:10]}: in your worktree run `git rebase --onto {sha} {old}`, "
+                cur = actual_stub_base(root, u, u["branch"]) if branch_exists(root, u["branch"]) else None
+                cur = cur or u.get("stub_target") or u["stub_base"]
+                if c["implementer"] not in stub_chain(st, x) or cur == sha:
+                    continue
+                u["stub_target"] = sha  # stub_base stays what the branch really has until it moves
+                fix = (f"{c['id']} stubs moved to {sha[:10]}: in your worktree run `git rebase --onto {sha} {cur}`, "
                        f"then make your code match {c['id']} v{c['version']}")
                 note(u, "FIX: " + fix)
                 write_brief(root, load_config(root), u, st)
@@ -1504,14 +1567,16 @@ def cmd_rebase(a, root):
     """Rebase a finished worker branch onto the current target (run before review)."""
     with State(root) as st:
         t = st.get(a.id)
-        ok, msg = rebase_task(root, t)
+        ok, msg = rebase_task(root, t, hold=stub_hold(st, t))
         if not ok:
             set_status(t, "NEEDS_FIX", msg)
             note(t, "FIX: " + msg)
         print(("OK " if ok else "CONFLICT ") + f"{t['id']}: {msg}")
 
 
-def rebase_task(root, t):
+def rebase_task(root, t, hold=None):
+    """Rebase a finished branch onto the target. `hold`: the unmerged implementers a stub-based
+    branch waits for; then only the clean-worktree and branch checks run, and the stubs stay."""
     wt = t.get("worktree")
     if not wt or not os.path.isdir(wt):
         return False, "worktree missing"
@@ -1521,18 +1586,32 @@ def rebase_task(root, t):
     cur = git(["rev-parse", "--abbrev-ref", "HEAD"], wt).stdout.strip()
     if cur != t["branch"]:
         return False, f"worktree is on {cur}, expected {t['branch']}"
-    sb = t.get("stub_base")
-    onto = sb and is_ancestor(wt, sb, "HEAD")
+    sb = actual_stub_base(wt, t, "HEAD")
+    if sb and hold:
+        return True, f"kept on stub commit {sb[:10]} until {hold} merges"
     # Started from another task's stub commit: replay only this task's own commits; the target now
     # has the real code, so the stubs must not be applied on top of it.
-    r = git(["rebase", "--onto", t["target"], sb] if onto else ["rebase", t["target"]], wt, check=False)
+    r = git(["rebase", "--onto", t["target"], sb] if sb else ["rebase", t["target"]], wt, check=False)
     if r.returncode != 0:
         files = git(["diff", "--name-only", "--diff-filter=U"], wt, check=False).stdout.split()
         git(["rebase", "--abort"], wt, check=False)
-        return False, f"rebase onto {t['target']} conflicts in: {', '.join(files) or '(see git)'}"
-    if sb:
+        msg = f"rebase onto {t['target']} conflicts in: {', '.join(files) or '(see git)'}"
+        if sb:
+            msg += (f". Your branch sits on stub commit {sb[:10]}: resolve with `git rebase --onto {t['target']} "
+                    f"{sb}` in your worktree, never a plain `git rebase {t['target']}` (it would replay the stubs "
+                    "over the real code)")
+        return False, msg
+    if t.get("stub_base") or t.get("stub_target"):
         t["stub_base"] = None
-    return True, f"rebased onto {t['target']}" + (f" (dropped stub commit {sb[:10]})" if onto else "")
+        t.pop("stub_target", None)
+    return True, f"rebased onto {t['target']}" + (f" (dropped stub commit {sb[:10]})" if sb else "")
+
+
+def stub_hold(st, t):
+    """The unmerged tasks a stub-based branch must keep its stubs for (None: nothing to hold)."""
+    if not (t.get("stub_base") or t.get("stub_target")):
+        return None
+    return ", ".join(after_pending(st, t)) or None
 
 
 def after_failure(cfg, t, msg, count=True, paused=False):
@@ -1574,11 +1653,20 @@ def cmd_worker_done(a, root):
         if a.orig_branch:
             t["orig_branch"] = a.orig_branch
         note(t, f"worker {a.agent} done")
-        pending = after_pending(st, t)
-        if t.get("stub_base") and pending:
-            ok, msg = True, f"kept on stub commit {t['stub_base'][:10]} until {', '.join(pending)} merges"
+        moved = t.get("stub_target")
+        if moved and not is_ancestor(t["worktree"], moved, "HEAD"):
+            ok, msg = False, (f"your branch is not on the new stub commit {moved[:10]} yet: run `git rebase --onto "
+                              f"{moved} {t['stub_base']}` in your worktree, make your code match the contract, "
+                              "commit, and report DONE again")
         else:
-            ok, msg = rebase_task(root, t)
+            if moved:
+                t["stub_base"] = moved
+                t.pop("stub_target", None)
+            ok, msg = rebase_task(root, t, hold=stub_hold(st, t))
+        for c in contracts_of(st, t["id"], "implementer"):
+            if c.get("stubs") and not c.get("stub_commit"):
+                print(f"WARNING: {t['id']} finished without a stub commit for {c['id']}; its callers start "
+                      f"from {t['target']} after {t['id']} merges")
         if not ok:
             set_status(t, "NEEDS_FIX", msg)
             note(t, "FIX: " + msg)
@@ -1994,6 +2082,10 @@ def cmd_cleanup(a, root):
                 elif t["status"] == "CANCELLED":
                     print(f"{t['id']}: kept {b} (unmerged work of a cancelled task; `cleanup --force` deletes it)")
             remove_brief(root, t["id"])
+        for c in (st.data.get("contracts") or {}).values():
+            if all(st.tasks.get(x, {}).get("status") in TERMINAL for x in [c["implementer"]] + c["callers"]):
+                for h in c.get("stub_history") or []:
+                    git(["update-ref", "-d", f"refs/dispatcher/stubs/{c['id']}-v{h['version']}"], root, check=False)
     git(["worktree", "prune"], root, check=False)
     print("cleanup done")
 

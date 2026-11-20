@@ -11,6 +11,7 @@ Exit codes: 0 merged, 1 NEEDS_FIX, 2 not runnable, 3 merge blocked by the orches
 import json
 import locale
 import os
+import re
 import subprocess
 
 import changelog
@@ -102,6 +103,8 @@ def _tdd_gate(root, cfg, t, wt):
     pre-flight of Ruflo's tdd-repair, moved to merge time). Returns an error message or None."""
     pats = (cfg.get("tdd") or {}).get("test_paths", d.TEST_PATHS)
     commits = d.git(["rev-list", "--reverse", f"{t['target']}..HEAD"], wt).stdout.split()
+    if commits and re.search(r"\bstubs for C\d+", d.git(["log", "-1", "--format=%s", commits[0]], wt).stdout):
+        commits = commits[1:]  # an implementer of stub contracts: stubs, then the failing tests, then the change
     if not commits:
         return "TDD: the branch has no commits"
     red = commits[0]
@@ -343,6 +346,7 @@ def _integrate(root, cfg, tid, t):
         t2 = st.get(tid)
         if wt_gone:
             t2["worktree"] = None
+        t2["merged_commit"] = d.git(["rev-parse", target], root).stdout.strip()
         d.set_status(t2, "DONE", f"merged into {target}" + (f"; {'; '.join(cleanup)}" if cleanup else ""))
         st.data["merged_since_mark"] = st.data.get("merged_since_mark", 0) + 1
     d.remove_brief(root, tid)

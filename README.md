@@ -299,7 +299,10 @@ for conflicting CLAUDE.md instructions here instead of editing CLAUDE.md. `statu
   before a change is refused (`review <ID> <verdict> --round N`). For
   typed code, `--stubs` makes T012 commit empty stubs first (`STATUS: STUBS`, `dispatcher
   stubs-done`); T013 starts from that commit, and the integrator drops it with `git rebase --onto`
-  once T012 is merged. The orchestrator shows the user a split before dispatching it
+  once T012 is merged. Nothing drops the stubs earlier (`rebase` and worker-done keep them, while
+  still checking for uncommitted work). After a contract change, callers are asked to move onto the
+  new stub commit, and the board records the move once their branch actually has it. Each stub
+  commit is kept under `refs/dispatcher/stubs/` until `cleanup`, so git can't garbage-collect it. The orchestrator shows the user a split before dispatching it
   (`dispatcher protocol contracts`).
 - **Cleanup** keeps worktrees with uncommitted changes and cancelled tasks' unmerged branches unless
   `dispatcher cleanup --force`.
