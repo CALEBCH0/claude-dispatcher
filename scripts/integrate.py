@@ -128,7 +128,15 @@ def _tdd_gate(root, cfg, t, wt):
     try:
         ok, _ = run_checks(wt, [{"cwd": cwd, "run": run, "timeout": c.get("timeout", 600)}], log, root)
     finally:
-        d.git(["checkout", "-q", t["branch"]], wt)
+        # The test run may have edited tracked files or left new ones (outputs the change commit
+        # adds), which would block switching back. The worktree was clean before it, so anything
+        # here came from the run; ignored build output stays.
+        d.git(["reset", "-q", "--hard"], wt, check=False)
+        d.git(["clean", "-fdq"], wt, check=False)
+        back = d.git(["checkout", "-q", t["branch"]], wt, check=False)
+    if back.returncode != 0:
+        return (f"TDD: could not switch the worktree back to {t['branch']} after the test run "
+                f"({(back.stderr or back.stdout).strip()[:200]}); run `git checkout {t['branch']}` in it")
     if ok:
         return (f"TDD: the tests from the first commit ({', '.join(files)}) already pass without the change, "
                 f"so they don't test it; make them fail for the reason the task describes; log: {log}")
@@ -251,6 +259,13 @@ def run(root, tid):
         d.set_status(t, "INTEGRATING")
         t = dict(t)
 
+    try:
+        return _integrate(root, cfg, tid, t)
+    except RuntimeError as e:  # a git step failed unexpectedly: never leave the task INTEGRATING
+        return _fail(root, tid, f"integration stopped: {str(e)[:300]}")
+
+
+def _integrate(root, cfg, tid, t):
     wt, branch, target = t.get("worktree"), t["branch"], t["target"]
     if not wt or not os.path.isdir(wt):
         return _fail(root, tid, "worktree missing; salvage/resume needed")

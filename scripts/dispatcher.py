@@ -289,7 +289,11 @@ def load_config(root):
     cfg.setdefault("integration", "auto")    # confirm: READY tasks wait for `dispatcher approve`
     if cfg["integration"] not in ("auto", "confirm"):
         raise SystemExit(f"error: integration must be auto or confirm, got {cfg['integration']!r}")
-    if cfg.get("tdd") is not None:           # test-first; absent/null = off
+    if cfg.get("tdd") is False:              # test-first; absent/null/false = off
+        cfg["tdd"] = None
+    if cfg.get("tdd") is not None and not isinstance(cfg["tdd"], dict):
+        raise SystemExit(f"error: tdd must be an object like {{\"types\": [\"fix\"]}}, false or null, got {cfg['tdd']!r}")
+    if cfg.get("tdd") is not None:
         cfg["tdd"].setdefault("types", ["fix"])
         cfg["tdd"].setdefault("test_paths", TEST_PATHS)
     # Subagent models (null = inherit the session's model). The orchestrator is the user's session.

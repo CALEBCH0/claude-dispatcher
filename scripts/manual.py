@@ -18,12 +18,18 @@ OWN = {rules.COMMIT_ENV: "1"}  # already checked here; the commit-msg hook lets 
 
 
 def _files(root, names):
+    """Paths relative to the checkout. A folder becomes its changed files (modified, deleted and
+    new ones git doesn't ignore): the steps below move single files in and out of the checkout."""
     out = []
     for n in names:
         rel = os.path.relpath(os.path.abspath(n), root).replace("\\", "/")
         if rel.startswith("../"):
             raise SystemExit(f"error: {n} is outside {root}")
-        out.append(rel)
+        if os.path.isdir(os.path.join(root, rel)):
+            listed = d.git(["ls-files", "-z", "-m", "-d", "-o", "--exclude-standard", "--", rel], root).stdout
+            out += [f for f in listed.split("\0") if f]
+        else:
+            out.append(rel)
     return sorted(set(out))
 
 
@@ -181,14 +187,20 @@ def submit(a, root):
         sha = d.git(["commit-tree", tree, "-p", head, "-m", msg], root).stdout.strip()
         d.git(["branch", t["branch"], sha], root)
         # The change lives on the task branch now: take it out of this checkout.
-        tracked = [f for f in files if d.git(["cat-file", "-e", f"{head}:{f}"], root, check=False).returncode == 0]
-        if tracked:
-            d.git(["checkout", head, "--"] + tracked, root)
-        for f in files:
-            if f not in tracked:
-                d.git(["rm", "-q", "--cached", "--ignore-unmatch", "--", f], root)
-                if os.path.exists(os.path.join(root, f)):
-                    os.remove(os.path.join(root, f))
+        try:
+            tracked = [f for f in files if d.git(["cat-file", "-e", f"{head}:{f}"], root, check=False).returncode == 0]
+            if tracked:
+                d.git(["checkout", head, "--"] + tracked, root)
+            for f in files:
+                if f not in tracked:
+                    d.git(["rm", "-q", "--cached", "--ignore-unmatch", "--", f], root)
+                    if os.path.isfile(os.path.join(root, f)):
+                        os.remove(os.path.join(root, f))
+        except (OSError, RuntimeError) as e:
+            # The branch may now hold the only copy of the change: keep it, and say how to get it back.
+            raise SystemExit(f"error: moving the change out of this checkout failed ({e}). It is saved on "
+                             f"{t['branch']} ({sha[:10]}): `git checkout {t['branch']} -- <file>` restores a "
+                             f"file; delete the branch once you have what you need. Nothing was added to the board.")
         t["submitted"] = sha
         d.note(t, f"submitted by hand: {sha[:10]} ({len(files)} file(s))")
         st.tasks[tid] = t
