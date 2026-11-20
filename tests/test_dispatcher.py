@@ -587,7 +587,9 @@ class AfterLocks(Base):
 
     def test_upstream_first_holds_the_lock_and_caller_waits(self):
         self.cli("dispatch", "impl", "--claims", "db")
-        self.assertIn("WAIT T002: db held by T001", self.cli("dispatch", "caller", "--claims", "db", "--after", "T001"))
+        out = self.cli("dispatch", "caller", "--claims", "db", "--after", "T001")
+        self.assertIn("WAIT T002: db held by T001", out)
+        self.assertIn("WARNING: T002 and T001 both claim db", out)
 
     def test_late_claim_by_caller_is_reserved_for_upstream(self):
         self.cli("new", "impl", "--claims", "db")
@@ -718,6 +720,26 @@ class ContractOrder(Contracts):
         self.cli("new", "c", "--after", "T001,T002")
         self.cli("set", "T001", "status=CANCELLED")
         self.assertIn("`dispatcher set T003 after=T002`", self.cli("next"))
+
+    def test_two_cancelled_links_can_be_removed_one_list_at_a_time(self):
+        self.cli("new", "a")
+        self.cli("new", "b")
+        self.cli("new", "c", "--depends", "T001", "--after", "T002")
+        self.cli("set", "T001", "status=CANCELLED")
+        self.cli("set", "T002", "status=CANCELLED")
+        self.cli("set", "T003", "after=")
+        self.cli("set", "T003", "depends=")
+        self.assertIn("START T003", self.cli("next"))
+
+    def test_contract_change_respawns_a_task_once(self):
+        self.pair()
+        self.cli("start", "T001")
+        self.cli("start", "T002")
+        self.cli("worker-done", "T002", "--agent", "a2", "--worktree", self.fake_worker("T002", {"c.txt": "c\n"}))
+        self.cli("set", "T002", "agent=")  # its worker is gone
+        out = self.cli("contract", "set", "C1", self.contract_file(CONTRACT.replace("x + 1", "x + 2"), "c2.md"))
+        self.assertIn("RESPAWN T002", out)
+        self.assertNotIn("RESUME T002", out)
 
     def test_verdict_from_an_older_review_round_is_refused(self):
         self.cli("new", "impl", "--no-qc")
@@ -894,6 +916,44 @@ class StubsStage3(StubHelpers):
         self.assertIn("use.txt", files)
         self.assertNotIn("lib.txt", files)  # neither stub commit was replayed
 
+    def test_chain_caller_moves_only_after_the_middle_implementer_republishes(self):
+        for name in ("store", "service", "command", "command2"):
+            self.cli("new", name, "--no-qc")
+        f = os.path.join(self.tmp, "c.md")
+        write(f, CONTRACT)
+        self.cli("contract", "add", f, "--implementer", "T001", "--callers", "T002,T003,T004", "--stubs")
+        self.cli("contract", "add", f, "--implementer", "T002", "--callers", "T003,T004", "--stubs")
+        self.cli("start", "T001")
+        wt1 = self.fake_worker("T001", {"lib1.txt": "stub\n"})
+        s1 = git(wt1, "rev-parse", "HEAD")
+        self.cli("stubs-done", "T001", "--commit", s1, "--agent", "a1", "--worktree", wt1)
+        self.cli("start", "T002")
+        wt2 = self.fake_worker("T002", {"lib2.txt": "stub\n"})
+        s2 = git(wt2, "rev-parse", "HEAD")
+        self.cli("stubs-done", "T002", "--commit", s2, "--agent", "a2", "--worktree", wt2)
+        self.cli("start", "T003")
+        wt3 = self.fake_worker("T003", {"use.txt": "u\n"})
+        f2 = os.path.join(self.tmp, "c2.md")
+        write(f2, CONTRACT.replace("x + 1", "x + 2"))
+        self.cli("contract", "set", "C1", f2)
+        s1v2 = self.commit_in(wt1, {"lib1.txt": "stub v2\n"}, "chore(core): stubs for C1 v2")
+        out = self.cli("stubs-done", "T001", "--commit", s1v2, "--agent", "a1", "--worktree", wt1)
+        self.assertIn(f"RESUME-WORKER a2 T002: C1 stubs moved to {s1v2[:10]}: in your worktree run "
+                      f"`git rebase --onto {s1v2} {s1}`", out)
+        self.assertIn("report `STATUS: STUBS` again", out)
+        self.assertNotIn("T003: C1 stubs moved", out)  # its base is T002's stub commit: moving it now drops C2
+        self.assertIn("wait  T004: stubs of C1, C2 are not in one line yet", self.cli("next"))
+        git(wt2, "rebase", "-q", "--onto", s1v2, s1)
+        s2b = git(wt2, "rev-parse", "HEAD")
+        out = self.cli("stubs-done", "T002", "--commit", s2b, "--agent", "a2", "--worktree", wt2)
+        self.assertIn(f"`git rebase --onto {s2b} {s2}`", out)
+        self.assertIn("START T004", out)
+        git(wt3, "rebase", "-q", "--onto", s2b, s2)
+        self.assertIn(f"kept on stub commit {s2b[:10]}", self.cli("worker-done", "T003", "--agent", "a3", "--worktree", wt3))
+        self.assertEqual((self.read(wt3, "lib1.txt"), self.read(wt3, "lib2.txt")), ("stub v2\n", "stub\n"))
+        self.cli("start", "T004")
+        self.assertEqual(self.board()["tasks"]["T004"]["stub_base"], s2b)
+
     def test_callers_of_a_merged_implementer_start_from_the_target(self):
         self.stub_pair()
         self.cli("start", "T001")
@@ -921,6 +981,7 @@ class StubsStage3(StubHelpers):
         out = self.cli("worker-done", "T002", "--agent", "a2", "--worktree", wt2)
         self.assertIn(f"not on the new stub commit {new[:10]} yet", out)
         self.assertIn("RESUME-WORKER a2 T002", out)
+        self.assertEqual(self.board()["tasks"]["T002"]["fail_rounds"], 0)
         git(wt2, "rebase", "-q", "--onto", new, old)
         out = self.cli("worker-done", "T002", "--agent", "a2", "--worktree", wt2)
         self.assertIn(f"kept on stub commit {new[:10]}", out)
