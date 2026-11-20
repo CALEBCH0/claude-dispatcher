@@ -373,10 +373,22 @@ mark it `dispatcher off`.
 
 ## Tests
 ```
-python -m unittest discover tests     # from the plugin root, ~45s
+python -m unittest discover tests     # from the plugin root; a few minutes
 ```
 End-to-end: each test builds throwaway git repos (isolated from your git config) and drives the CLI
 and session-start hook the way the orchestrator does, with fake workers. Run after every change.
+
+## Releasing this plugin
+Each user-visible change adds a fragment to `.changes/<name>.md`, in the same format as a project's
+changelog fragments (`Added: ...`, `Fixed [major]: ...` + `Why:`). To release:
+1. Fold the fragments into `CHANGELOG.md` under `## Unreleased`, then move them under
+   `## [X.Y.Z] - <date>`. `scripts/changelog.py` does both (`parse_fragment`, `fold_changelog`,
+   `cut_release`), and `suggest_version` picks the number: a breaking change on 0.x or any
+   Added/Changed/Removed entry is a minor bump, fixes only a patch. Delete the folded fragments.
+2. Set the same version in `.claude-plugin/plugin.json` and commit both as `chore(release): X.Y.Z`.
+3. Tag that commit `vX.Y.Z` (lightweight, like the others) and push the branch with the tag:
+   `git push origin main vX.Y.Z`. Every version has a tag; 0.10.0 to 0.13.0 were bumped inside
+   feature commits without one and were tagged afterwards.
 
 ## Notes / limits
 - Workers branch from the task's recorded base commit (`git checkout -B dispatch/<ID> <base>`),
