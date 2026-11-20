@@ -16,7 +16,7 @@ YOU -> ORCHESTRATOR (main session, dispatch only)
 | Path | Role |
 |---|---|
 | `hooks/hooks.json` + `scripts/session_start.py` | Injects `protocol.md` + the live task board + recent work into the **main** session on startup/resume/clear/compact, only in repos with `.claude/dispatcher.json`, kept under Claude Code's 10,000-char hook limit (beyond it the text is replaced by a 2KB preview). Silent in subagents and worker checkouts. On startup/resume it reconciles state (dead workers -> `INTERRUPTED`). |
-| `protocol/*.md` | Reference topics the orchestrator reads on demand (`dispatcher protocol knowledge|mail|recovery|gates`), keeping the always-loaded protocol small. |
+| `protocol/*.md` | Reference topics the orchestrator reads on demand (`dispatcher protocol knowledge|mail|recovery|gates|contracts`), keeping the always-loaded protocol small. |
 | `scripts/dispatcher.py` (`bin/dispatcher`) | State machine + lock scheduler. Atomic writes, file lock. |
 | `scripts/integrate.py` | The integrator. Never resolves conflicts or fixes failures; sends the task back to `NEEDS_FIX`. |
 | `scripts/changelog.py` | Changelog text: fragment parsing/validation, folding, release cutting, version bumps, `recap --why`. |
@@ -266,9 +266,9 @@ for conflicting CLAUDE.md instructions here instead of editing CLAUDE.md. `statu
 ## Gates
 - **Approval before merge** (`"integration": "confirm"`; `"auto"`, the default when unset, merges as
   soon as checks pass). Reviewed tasks stay `READY (awaiting approval)`. `next` prints one
-  `APPROVE <IDs> [backlog]: <titles> (+ins -del, files)` line per group: tasks sharing a backlog
-  entry or main area. A group waits while a task of the same backlog entry is still being worked on,
-  so a feature is approved once. `dispatcher approve <IDs>` lets them integrate; `dispatcher reject
+  `APPROVE <IDs> [backlog,contracts]: <titles> (+ins -del, files)` line per group: tasks sharing a
+  backlog entry, a main area, or a `--depends`/`--after` link. A group waits while a task of the same
+  backlog entry, or one tied to it by `--after`, is still being worked on, so a feature is approved once. `dispatcher approve <IDs>` lets them integrate; `dispatcher reject
   <ID> "<changes>"` sends one back to its worker. Any later change needs a new approval.
 - **Test-first** (a `tdd` section in dispatcher.json: `types`, default `["fix"]`, and `test_paths`,
   plus `commands.test_files`, a command running only `{files}`). Tasks of those types, or any task
@@ -284,6 +284,20 @@ for conflicting CLAUDE.md instructions here instead of editing CLAUDE.md. `statu
 - **Dependencies.** `--depends` must name existing, non-cancelled tasks; `set <ID> depends=...`
   checks for cycles. A task whose dependency is cancelled gets an `ASK-USER` line instead of
   waiting forever.
+- **Start early, merge after (`--after`) and contracts.** `--after T012` starts a task now and
+  holds it at READY until T012 is merged; cycles are checked over `--depends` and `--after`
+  together. A task never takes a lock that an unmerged prerequisite (`--after` or `--depends`,
+  followed through the chain) still needs, at start or on a late `claim`: it would hold the lock
+  while waiting for that prerequisite to merge. When it already holds one (a late claim by the
+  upstream, or a link added afterwards), `next` asks the user, and `claim <ID> <res> --force` /
+  `start <ID> --force` lets the upstream through. In confirm mode, approval waits only for linked
+  tasks being worked on, never for queued or blocked ones. A contract (`dispatcher contract add <file> --implementer T012 --callers T013`) is the
+  signatures T012 implements and T013 calls, with every input and output described; both briefs
+  carry it, and `contract set` sends a change to running workers and sends finished ones back. For
+  typed code, `--stubs` makes T012 commit empty stubs first (`STATUS: STUBS`, `dispatcher
+  stubs-done`); T013 starts from that commit, and the integrator drops it with `git rebase --onto`
+  once T012 is merged. The orchestrator shows the user a split before dispatching it
+  (`dispatcher protocol contracts`).
 - **Cleanup** keeps worktrees with uncommitted changes and cancelled tasks' unmerged branches unless
   `dispatcher cleanup --force`.
 

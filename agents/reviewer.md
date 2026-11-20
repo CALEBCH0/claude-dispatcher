@@ -35,6 +35,10 @@ Always check:
   change against their rules.
 - **Project reviewer rules**: when the brief has a **Reviewer rules** section, check the change
   against each rule in it.
+- **Contracts**: when the brief has a `Contract you implement` or `Contract you code against`
+  section, check this task's side matches it exactly (names, types, inputs, outputs, errors, side
+  effects). A caller must not hold its own copy of the contract's functions in product code (fakes
+  belong in tests). A mismatch is MAJOR.
 
 - **Documentation**: the brief lists *required* docs for the task type (missing = MAJOR) and
   *judgment* rules for the rest. Challenge the worker's judgment where it matters: flag as MAJOR

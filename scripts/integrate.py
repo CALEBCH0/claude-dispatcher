@@ -248,6 +248,10 @@ def run(root, tid):
         if t["status"] != "READY":
             print(f"error: {tid} is {t['status']}, expected READY")
             return 2
+        pending = d.after_pending(st, t)
+        if pending:
+            print(f"WAIT {tid}: merges after {', '.join(pending)}")
+            return 2
         if cfg["integration"] == "confirm" and not t.get("approved"):
             print(f"error: {tid} is waiting for the user's approval (`dispatcher approve {tid}`)")
             return 2

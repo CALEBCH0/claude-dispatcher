@@ -2,8 +2,11 @@
 
 ## Approval (`integration: "confirm"` in dispatcher.json)
 - Reviewed tasks stay READY until the user approves them. `next` prints one line per group:
-  `APPROVE T004,T005 [B007]: <titles> (+120 -30, 6 files)`. Tasks are grouped by shared backlog
-  entry, `--depends` chain or main area. A group waits while a same-feature sibling is still being worked on.
+  `APPROVE T004,T005 [B007,C1]: <titles> (+120 -30, 6 files)`. Tasks are grouped by shared backlog
+  entry, `--depends`/`--after` link or main area. A group waits while a same-feature sibling (same
+  backlog entry, or tied by `--after`) is still being worked on. A `[C1]` tag means the group
+  includes a contract's signatures. `--after` tasks merge only after their upstream
+  (`wait <ID>: merges after T00X`).
 - Ask the user once per group, in one or two lines (titles + diff stats; offer
   `git diff <target>...dispatch/<ID>` if they want detail).
   - Yes: `dispatcher approve T004 T005`, then act on its `next:` block (INTEGRATE lines).

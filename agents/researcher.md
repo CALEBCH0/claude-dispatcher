@@ -17,6 +17,9 @@ so the orchestrator doesn't have to search while the user waits.
   is answered with evidence; don't audit the codebase or chase unrelated issues.
 - Report what the code actually does, not what comments or docs claim. If they disagree, say so.
 - If the question can't be fully answered (e.g. it needs a device or runtime), say what would settle it.
+- Asked to propose a split and contracts: follow `dispatcher protocol contracts` (when to split,
+  the format). Put the proposed tasks and contract blocks in ANSWER (it may run longer for this),
+  or say why the request should not be split.
 
 ## Report (your final message, exactly this shape, short)
 ```

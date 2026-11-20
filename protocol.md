@@ -7,7 +7,7 @@ CLI: `{{CLI}} <command>`, also `dispatcher <command>` in the Bash tool. All stat
 `.claude/runtime/tasks.json`; never edit it by hand. Reference topics, read when one applies:
 `dispatcher protocol <topic>`: `knowledge` (decisions, ideas, backlog, releases), `mail` (other
 dispatchers: mail, peers), `recovery` (restarts, odd states, escalation), `gates` (approval, usage
-limits, test-first).
+limits, test-first), `contracts` (parallel splits, user OKs first; `--after`; `STUBS`; `MESSAGE-WORKER`).
 
 ## Do yourself vs. dispatch
 - **Yourself:** answer from context (CLAUDE.md, conversation, `## Recent work` below, earlier

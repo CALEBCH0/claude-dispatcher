@@ -464,21 +464,107 @@ def capacity(cfg, resource):
     return int(cfg["exclusive_resources"].get(resource, {}).get("capacity", 1))
 
 
-def blockers(st, cfg, task):
-    """Reasons the task cannot start right now (empty list = can start)."""
+def prereqs(st, tid):
+    """Unmerged tasks that must merge before `tid`: its `--after` and `--depends` links, followed
+    transitively."""
+    seen, todo = set(), list(st.tasks.get(tid, {}).get("after") or []) + list(st.tasks.get(tid, {}).get("depends_on") or [])
+    while todo:
+        x = todo.pop()
+        u = st.tasks.get(x)
+        if x in seen or not u or u["status"] in TERMINAL:
+            continue
+        seen.add(x)
+        todo += (u.get("after") or []) + (u.get("depends_on") or [])
+    seen.discard(tid)
+    return sorted(seen)
+
+
+def lock_conflict(st, cfg, task, res):
+    """Why `task` can't take `res` now, or None. Besides the normal capacity rule, a task never takes
+    a lock that one of its unmerged prerequisites still needs (claimed or waiting for it, not yet
+    holding it) when that would leave the prerequisite no room: the task can't merge before that
+    prerequisite, so holding the lock while it waits would deadlock both."""
+    h = holders(st, res, exclude=task["id"])
+    cap = capacity(cfg, res)
+    if len(h) >= cap:
+        return f"{res} held by {', '.join(h)}"
+    need = [x for x in prereqs(st, task["id"])
+            if (res in st.tasks[x]["claims"] and st.tasks[x]["status"] not in HOLDING)
+            or st.tasks[x].get("waiting_for") == res]
+    if need and len(h) + 1 + len(need) > cap:
+        return f"{res} reserved for {', '.join(need)} (merges first)"
+    return None
+
+
+def lock_deadlock(st, cfg, task, res):
+    """Holders of `res` that can only merge after `task` (it is one of their prerequisites), when
+    they alone fill the lock: `task` would wait for them forever. Empty = no deadlock."""
+    later = [x for x in holders(st, res, exclude=task["id"]) if task["id"] in prereqs(st, x)]
+    return later if len(later) >= capacity(cfg, res) else []
+
+
+def deadlock_line(st, cfg, task, res, how):
+    later = lock_deadlock(st, cfg, task, res)
+    if not later:
+        return None
+    return (f"ASK-USER {task['id']}: needs {res}, held by {', '.join(later)}, which can only merge after "
+            f"{task['id']}, so neither can finish. Ask the user: let {task['id']} take it anyway "
+            f"(`{how}`), or cancel {', '.join(later)}")
+
+
+def blockers(st, cfg, task, force_locks=False):
+    """Reasons the task cannot start right now (empty list = can start). `force_locks`: the user
+    agreed to break a lock deadlock; lock rules are skipped."""
     why = []
     for dep in task.get("depends_on", []):
         d = st.tasks.get(dep)
         if not d or d["status"] != "DONE":
             why.append(f"depends on {dep} ({d['status'] if d else 'missing'})")
-    for res in task["claims"]:
-        h = holders(st, res, exclude=task["id"])
-        if len(h) >= capacity(cfg, res):
-            why.append(f"{res} held by {', '.join(h)}")
+    for c in contracts_of(st, task["id"], "caller"):
+        if c.get("stubs") and not c.get("stub_commit"):
+            why.append(f"waiting for {c['id']} stubs from {c['implementer']}")
+    for res in [] if force_locks else task["claims"]:
+        c = lock_conflict(st, cfg, task, res)
+        if c:
+            why.append(c)
     running = [t for t in st.tasks.values() if t["status"] == "RUNNING"]
     if len(running) >= cfg["max_workers"]:
         why.append(f"max_workers ({cfg['max_workers']}) reached")
     return why
+
+
+def after_pending(st, task):
+    """`--after` tasks not merged yet: this task may start, but it merges only after them."""
+    out = []
+    for x in task.get("after") or []:
+        d = st.tasks.get(x)
+        if not d or d["status"] != "DONE":
+            out.append(f"{x} ({d['status'] if d else 'missing'})")
+    return out
+
+
+def contracts_of(st, tid, role=None):
+    """Contracts this task implements (role 'implementer'), calls ('caller'), or either (None)."""
+    out = []
+    for c in sorted((st.data.get("contracts") or {}).values(), key=lambda c: int(c["id"][1:])):
+        if role in (None, "implementer") and c["implementer"] == tid:
+            out.append(c)
+        elif role in (None, "caller") and tid in c["callers"]:
+            out.append(c)
+    return out
+
+
+def is_ancestor(cwd, a, b):
+    return git(["merge-base", "--is-ancestor", a, b], cwd, check=False).returncode == 0
+
+
+def range_base(root, t, ref=None):
+    """Where the task's own commits start: normally the target; for a task started from another
+    task's stub commit, that commit (until the integrator rebases the stubs away)."""
+    sb, ref = t.get("stub_base"), ref or t["branch"]
+    if sb and (is_ancestor(root, sb, ref) or not branch_exists(root, ref)):  # no branch yet: it starts there
+        return sb
+    return t["target"]
 
 
 def resolve_target(root, cfg):
@@ -525,7 +611,7 @@ def new_task(tid, desc, title, types, areas, claims, backlog=None, **extra):
         "id": tid, "title": title or desc.splitlines()[0][:80], "desc": desc,
         "type": types, "areas": areas,
         "status": "QUEUED", "claims": claims,
-        "qc": not NO_QC_BY_DEFAULT.intersection(types), "depends_on": [],
+        "qc": not NO_QC_BY_DEFAULT.intersection(types), "depends_on": [], "after": [],
         "target": None, "base_commit": None, "branch": f"dispatch/{tid}",
         "worktree": None, "agent": None, "reviewer": None, "orig_branch": None,
         "resume": False, "created": now(), "updated": now(), "notes": [],
@@ -544,37 +630,46 @@ def cmd_new(a, root):
                          "/dispatcher:init offers it)")
     tdd = bool(cfg.get("tdd")) and not a.no_tdd and (a.tdd or bool(set(types) & set(cfg["tdd"]["types"])))
     deps = [x.strip().upper() for x in (a.depends or "").split(",") if x.strip()]
+    after = [x.strip().upper() for x in (getattr(a, "after", None) or "").split(",") if x.strip()]
     with State(root) as st:
-        check_depends(st, None, deps)
+        check_depends(st, None, deps, after)
         n = next_task_id(root, st.data["next_id"])
         tid = f"T{n:03d}"
         st.data["next_id"] = n + 1
-        st.tasks[tid] = new_task(tid, a.desc, a.title, types, areas, claims, backlog, depends_on=deps,
+        st.tasks[tid] = new_task(tid, a.desc, a.title, types, areas, claims, backlog, depends_on=deps, after=after,
                                  qc=a.qc or (not a.no_qc and not NO_QC_BY_DEFAULT.intersection(types)),
                                  hard=bool(a.hard), tdd=tdd)
         print(f"{tid} created (QUEUED) type={','.join(types)} claims={claims or '-'} "
               f"qc={'yes' if st.tasks[tid]['qc'] else 'no'}{' tdd=yes' if tdd else ''} "
-              f"model={model_name(worker_model(cfg, st.tasks[tid]))}")
+              f"model={model_name(worker_model(cfg, st.tasks[tid]))}" + (f" after={','.join(after)}" if after else ""))
+        for x in after:
+            shared = sorted(set(claims) & set(st.tasks[x]["claims"]))
+            if shared:
+                print(f"WARNING: {tid} and {x} both claim {', '.join(shared)}, so {tid} cannot start before {x} "
+                      f"merges and --after gains nothing; use --depends {x}")
 
 
-def check_depends(st, tid, deps):
-    """Dependencies must be tasks on this board that can still finish, and must not loop back."""
-    for dep in deps:
-        d = st.tasks.get(dep)
-        if dep == tid:
-            raise SystemExit(f"error: --depends {dep}: a task cannot depend on itself")
-        if not d:
-            raise SystemExit(f"error: --depends {dep}: no such task on this board")
-        if d["status"] == "CANCELLED":
-            raise SystemExit(f"error: --depends {dep}: that task was cancelled")
-    seen, todo = set(), list(deps)
+def check_depends(st, tid, deps, after=()):
+    """`--depends` and `--after` targets must be tasks on this board that can still finish, and the
+    two kinds of link together must not loop back (an `--after` loop would wait at READY forever)."""
+    for flag, ids in (("--depends", deps), ("--after", after)):
+        for dep in ids:
+            d = st.tasks.get(dep)
+            if dep == tid:
+                raise SystemExit(f"error: {flag} {dep}: a task cannot depend on itself")
+            if not d:
+                raise SystemExit(f"error: {flag} {dep}: no such task on this board")
+            if d["status"] == "CANCELLED":
+                raise SystemExit(f"error: {flag} {dep}: that task was cancelled")
+    seen, todo = set(), list(deps) + list(after)
     while tid and todo:
         x = todo.pop()
         if x == tid:
-            raise SystemExit(f"error: depends={','.join(deps)} would create a cycle through {tid}")
+            links = ",".join(list(deps) + list(after))
+            raise SystemExit(f"error: depends/after={links} would create a cycle through {tid}")
         if x not in seen:
             seen.add(x)
-            todo += st.tasks.get(x, {}).get("depends_on", [])
+            todo += st.tasks.get(x, {}).get("depends_on", []) + st.tasks.get(x, {}).get("after", [])
 
 
 def worker_model(cfg, t):
@@ -601,13 +696,14 @@ def cli_path():
     return os.path.abspath(__file__).replace("\\", "/")
 
 
-def write_brief(root, cfg, t):
+def write_brief(root, cfg, t, st=None):
     """Save the brief where the worker/reviewer read it, so it never passes through the
-    orchestrator's context. Rewritten on every spawn (fix notes, resume state stay current)."""
+    orchestrator's context. Rewritten on every spawn (fix notes, resume state stay current).
+    `st`: the open board, for the task's contracts."""
     os.makedirs(paths(root)["briefs"], exist_ok=True)
     p = os.path.join(paths(root)["briefs"], f"{t['id']}.md")
     with open(p, "w", encoding="utf-8") as f:
-        f.write(render_brief(root, cfg, t) + "\n")
+        f.write(render_brief(root, cfg, t, st) + "\n")
     return p
 
 
@@ -618,21 +714,21 @@ def remove_brief(root, tid):
         pass
 
 
-def worker_spawn(root, cfg, t):
+def worker_spawn(root, cfg, t, st=None):
     """SPAWN line + the BRIEF marker + the worker's prompt. Sessions still on the pre-0.11 protocol
     pass "everything after the BRIEF line" as the prompt, which is this pointer."""
-    p = write_brief(root, cfg, t)
+    p = write_brief(root, cfg, t, st)
     return [f"SPAWN worker {t['id']} model={model_name(worker_model(cfg, t))}",
             "=" * 20 + " BRIEF (pass verbatim to dispatcher:worker) " + "=" * 20,
             f"Dispatcher task {t['id']}. Your brief: {p}\nRead it first and follow it exactly. "
             f"If you cannot read it, run: python \"{cli_path()}\" --root \"{root}\" brief {t['id']}"]
 
 
-def reviewer_spawn(root, cfg, t):
-    p = write_brief(root, cfg, t)
+def reviewer_spawn(root, cfg, t, st=None):
+    p = write_brief(root, cfg, t, st)
     return [f"SPAWN reviewer {t['id']} model={model_name(reviewer_model(cfg, t))} "
             f"prompt=\"Review dispatcher task {t['id']}. Brief: {p}. Target: {t['target']}. "
-            f"Range: {t['target']}..{t['branch']}. Worktree: {t.get('worktree')}.\""]
+            f"Range: {range_base(root, t)}..{t['branch']}. Worktree: {t.get('worktree')}.\""]
 
 
 def cmd_start(a, root):
@@ -641,11 +737,15 @@ def cmd_start(a, root):
         t = st.get(a.id)
         if t["status"] not in ("QUEUED", "INTERRUPTED", "NEEDS_FIX", "BLOCKED"):
             raise SystemExit(f"error: {t['id']} is {t['status']}, cannot start")
-        why = blockers(st, cfg, t) if t["status"] == "QUEUED" else []
+        why = blockers(st, cfg, t, force_locks=getattr(a, "force", False)) if t["status"] == "QUEUED" else []
         if st.data.get("paused"):
             why = [f"dispatcher paused ({st.data['paused']['reason']}); `dispatcher unpause` first"]
         if why:
             print(f"WAIT {t['id']}: " + "; ".join(why))
+            for r in t["claims"] if t["status"] == "QUEUED" else []:
+                dl = deadlock_line(st, cfg, t, r, f"dispatcher start {t['id']} --force")
+                if dl:
+                    print(dl)
             return
         target = resolve_target(root, cfg)
         for c in cfg["commands"].get("worker_check", []):
@@ -656,6 +756,9 @@ def cmd_start(a, root):
         if t["status"] == "QUEUED":
             t["target"] = target
             t["base_commit"] = git(["rev-parse", target], root).stdout.strip()
+            sb = stub_start(root, st, t)
+            if sb:
+                t["base_commit"] = t["stub_base"] = sb
         set_status(t, "RUNNING")
         branch = current_branch(root)
         print(f"OK {t['id']} RUNNING checkout={root} branch={branch} target={t['target']} "
@@ -667,17 +770,30 @@ def cmd_start(a, root):
         if dirty:
             print(f"WARNING: this checkout has {len(dirty)} uncommitted change(s); "
                   "the worker starts from the last commit and will NOT see them.")
-        print("\n".join(worker_spawn(root, cfg, t)))
+        print("\n".join(worker_spawn(root, cfg, t, st)))
+
+
+def stub_start(root, st, t):
+    """The stub commit a caller of `--stubs` contracts starts from: the newest one, which must
+    contain the others (a chain T012 -> T013 -> T014 stacks them; unrelated ones can't combine)."""
+    shas = sorted({c["stub_commit"] for c in contracts_of(st, t["id"], "caller") if c.get("stubs")})
+    for s in shas:
+        if all(is_ancestor(root, o, s) for o in shas):
+            return s
+    if shas:
+        raise SystemExit(f"error: {t['id']} calls stub contracts whose stub commits are not in one line "
+                         f"({', '.join(x[:10] for x in shas)}); it can start from only one of them")
+    return None
 
 
 def cmd_brief(a, root):
     cfg = load_config(root)
     with State(root, write=False) as st:
         t = st.get(a.id)
-    print(render_brief(root, cfg, t))
+        print(render_brief(root, cfg, t, st))
 
 
-def render_brief(root, cfg, t):
+def render_brief(root, cfg, t, st=None):
     res = cfg["exclusive_resources"]
     others = {k: v for k, v in res.items() if k not in t["claims"] and v.get("paths")}
     L = [f"# Dispatcher task {t['id']}", "", "## Task", t["desc"], "", "## Setup (do this first)"]
@@ -713,7 +829,10 @@ def render_brief(root, cfg, t):
     L += ["", "## Exclusive resources you do NOT hold (do not modify these paths)"]
     L += [f"- {k}: {', '.join(v['paths'])}" for k, v in others.items()] or ["- (none)"]
     L += ["If the task turns out to need one of these, stop and report `STATUS: BLOCKED` with "
-          "`NEEDS: <resource>` instead of editing it.", "", "## Validation budget"]
+          "`NEEDS: <resource>` instead of editing it."]
+    if st is not None:
+        L += contract_sections(root, st, t)
+    L += ["", "## Validation budget"]
     wc = cfg["commands"].get("worker_check", [])
     if wc:
         L.append("Run only these checks (plus narrowly targeted tests for code you changed):")
@@ -738,6 +857,48 @@ def render_brief(root, cfg, t):
         if fixes:
             L += ["", "## Fix requests from earlier rounds"] + [f"- {n}" for n in fixes[-5:]]
     return "\n".join(L)
+
+
+def contract_sections(root, st, t):
+    """Brief sections for the contracts this task implements or calls, and its stub base."""
+    L = []
+    for c in contracts_of(st, t["id"], "implementer"):
+        L += ["", f"## Contract you implement: {c['id']} v{c['version']}",
+              f"Called by {', '.join(c['callers'])}, whose code is being written right now against this exact text.",
+              "- Make these exact names, parameters, return types and behaviour exist. Inputs, outputs, errors "
+              "and side effects must match the descriptions.",
+              "- You may add private helpers and decide anything the contract leaves to the implementer.",
+              "- If the contract can't work as written, stop and report `STATUS: BLOCKED`, `NEEDS: contract`, "
+              "with the change you need in NOTES. Never change it on your own: the callers depend on it."]
+        if c.get("stubs") and c.get("stub_commit"):
+            L.append(f"- Your stub commit is {c['stub_commit'][:10]}. Never rewrite it or anything before it; "
+                     "build on top of it.")
+        elif c.get("stubs"):
+            L.append(f"- **Stubs first.** Your FIRST commit holds only these functions and types exactly as "
+                     "written, in the files the contract names, with bodies that only throw a 'not implemented' "
+                     "error (`raise NotImplementedError`, `throw new Error(\"not implemented\")`, `todo!()`). "
+                     f"Commit it as `chore(<area>): stubs for {c['id']}`, run the brief's checks, then STOP and "
+                     "report `STATUS: STUBS` with `STUBS: <full hash of that commit>`. You will be resumed to "
+                     "write the real code. Never rewrite that commit later.")
+        L += ["", c["text"].strip()]
+    for c in contracts_of(st, t["id"], "caller"):
+        impl = st.tasks.get(c["implementer"], {})
+        only = " (only its empty stubs are)" if c.get("stubs") else ""
+        L += ["", f"## Contract you code against: {c['id']} v{c['version']} "
+                  f"(implemented by {c['implementer']}, {impl.get('status', '?')})",
+              f"- {c['implementer']}'s code is NOT in your worktree{only}. Call the functions exactly as "
+              "written. Never implement them, and never add a copy of them in product code.",
+              "- In tests, fake them the way the contract says. Fakes go in test files only.",
+              f"- Your code merges only after {c['implementer']} does; the full checks then run with the real code.",
+              "- If the contract can't work for your side, stop and report `STATUS: BLOCKED`, "
+              "`NEEDS: contract`, with the change you need in NOTES."]
+        L += ["", c["text"].strip()]
+    if t.get("stub_base") and t.get("branch") and range_base(root, t) != t["target"]:
+        L += ["", "## Stub base",
+              f"Your branch starts from {t['stub_base'][:10]}, a stub commit made by another task. Never edit, "
+              f"rewrite or revert the files it added, and never rebase onto `{t['target']}` yourself: the "
+              "integrator drops the stub commits once the real code is merged."]
+    return L
 
 
 def tdd_section(root, cfg, t):
@@ -1085,16 +1246,187 @@ def cmd_set(a, root):
                 note(t, f"tdd={'on' if t['tdd'] else 'off'}")
             elif k == "depends":
                 deps = [x.strip().upper() for x in v.split(",") if x.strip()]
-                check_depends(st, t["id"], deps)
+                check_depends(st, t["id"], deps, t.get("after") or [])
                 t["depends_on"] = deps
                 note(t, f"depends={','.join(deps) or '-'}")
+            elif k == "after":
+                after = [x.strip().upper() for x in v.split(",") if x.strip()]
+                check_depends(st, t["id"], t.get("depends_on") or [], after)
+                t["after"] = after
+                note(t, f"after={','.join(after) or '-'}")
             else:
                 raise SystemExit(f"error: cannot set {k}")
         print(f"{t['id']} {t['status']}")
 
 
+CONTRACT_OPEN = {"QUEUED", "RUNNING", "BLOCKED", "NEEDS_FIX", "INTERRUPTED"}
+
+
+def read_text_arg(path):
+    if path == "-":
+        return sys.stdin.read()
+    with open(path, encoding="utf-8") as f:
+        return f.read()
+
+
+def tell_worker(t, msg):
+    """How the orchestrator reaches a task's live worker: by agent id once the board knows it
+    (recorded at STUBS/DONE), else the worker it spawned for this task."""
+    if t.get("agent"):
+        return f"RESUME-WORKER {t['agent']} {t['id']}: {msg}"
+    return f"MESSAGE-WORKER {t['id']}: {msg}"
+
+
+def cmd_contract(a, root):
+    """Function signatures one task implements and others call while both are in progress.
+    add FILE --implementer T --callers T,T [--stubs] | set C1 FILE | show [C1]"""
+    cfg = load_config(root)
+    args = list(a.args)
+    if a.action == "show":
+        with State(root, write=False) as st:
+            cs = st.data.get("contracts") or {}
+            pick = [cs[x.upper()] for x in args if x.upper() in cs] if args else list(cs.values())
+            if args and not pick:
+                raise SystemExit(f"error: unknown contract {args[0]}")
+            if not pick:
+                print("no contracts")
+            for c in sorted(pick, key=lambda c: int(c["id"][1:])):
+                stub = (f" stubs={c['stub_commit'][:10] if c.get('stub_commit') else 'pending'}"
+                        if c.get("stubs") else "")
+                print(f"{c['id']} v{c['version']}: {c['implementer']} implements, {', '.join(c['callers'])} "
+                      f"call{stub}")
+                if args:
+                    print(c["text"].rstrip())
+        return
+    out = []
+    with State(root) as st:
+        cs = st.data.setdefault("contracts", {})
+        if a.action == "add":
+            if len(args) != 1 or not a.implementer or not a.callers:
+                raise SystemExit("usage: dispatcher contract add FILE --implementer T012 --callers T013[,T014] [--stubs]")
+            text = read_text_arg(args[0]).strip()
+            impl = st.get(a.implementer)
+            callers = [st.get(x.strip())["id"] for x in a.callers.split(",") if x.strip()]
+            if impl["id"] in callers:
+                raise SystemExit("error: a task cannot call its own contract")
+            for t in [impl] + [st.tasks[x] for x in callers]:
+                if t["status"] not in CONTRACT_OPEN:
+                    raise SystemExit(f"error: {t['id']} is {t['status']}; contracts are added before its work is done")
+            if a.stubs:
+                started = [x for x in callers if st.tasks[x]["status"] != "QUEUED"]
+                if started:
+                    raise SystemExit(f"error: --stubs: {', '.join(started)} already started without the stubs; "
+                                     "add the contract before starting its callers")
+            for x in callers:
+                t = st.tasks[x]
+                if impl["id"] not in (t.get("after") or []) + (t.get("depends_on") or []):
+                    check_depends(st, x, t.get("depends_on") or [], (t.get("after") or []) + [impl["id"]])
+                    t["after"] = (t.get("after") or []) + [impl["id"]]
+                    note(t, f"after+={impl['id']} (calls its contract)")
+                    out.append(f"{x} now merges after {impl['id']} (--after)")
+            n = st.data.get("next_contract", 1)
+            st.data["next_contract"] = n + 1
+            cid = f"C{n}"
+            cs[cid] = {"id": cid, "version": 1, "text": text, "implementer": impl["id"], "callers": callers,
+                       "stubs": bool(a.stubs), "stub_commit": None, "created": now(), "history": []}
+            for t in [impl] + [st.tasks[x] for x in callers]:
+                note(t, f"contract {cid} v1 added")
+                if t["status"] in ("RUNNING", "BLOCKED"):
+                    p = write_brief(root, cfg, t, st)
+                    out.append(tell_worker(t, f"contract {cid} was added to your task; re-read your brief ({p}), "
+                                              f"section {cid}, and follow it"))
+            out.insert(0, f"OK {cid} v1: {impl['id']} implements, {', '.join(callers)} call"
+                          + (" (stubs first)" if a.stubs else ""))
+        elif a.action == "set":
+            if len(args) != 2:
+                raise SystemExit("usage: dispatcher contract set C1 FILE")
+            c = cs.get(args[0].upper())
+            if not c:
+                raise SystemExit(f"error: unknown contract {args[0]}")
+            impl = st.tasks[c["implementer"]]
+            if impl["status"] in TERMINAL:
+                raise SystemExit(f"error: {impl['id']} is {impl['status']}; dispatch a new task to change merged code")
+            c["history"].append({"version": c["version"], "text": c["text"], "until": now()})
+            c["version"] += 1
+            c["text"] = read_text_arg(args[1]).strip()
+            v, cid = c["version"], c["id"]
+            out.append(f"OK {cid} v{v} recorded")
+            for t in [impl] + [st.tasks[x] for x in c["callers"] if x in st.tasks]:
+                s = t["status"]
+                msg = f"contract {cid} changed to v{v}"
+                note(t, msg)
+                if s in TERMINAL or s == "QUEUED":
+                    continue
+                todo = "update your code to match"
+                if t is impl and c.get("stubs") and c.get("stub_commit"):
+                    todo = ("first update the stub functions/your code so the signatures match v{0}, commit, run "
+                            "the checks and report `STATUS: STUBS` with that commit's hash; then continue").format(v)
+                if s == "INTEGRATING":
+                    out.append(f"WARNING: {t['id']} is integrating with v{v - 1}; if it merges, dispatch a follow-up")
+                elif s in ("RUNNING", "BLOCKED"):
+                    p = write_brief(root, cfg, t, st)
+                    out.append(tell_worker(t, f"{msg}. Re-read section {cid} of your brief ({p}) and {todo}"))
+                elif s in ("REVIEW", "READY"):
+                    t["approved"] = False
+                    fix = f"{msg}; {todo} (brief section {cid})"
+                    note(t, "FIX: " + fix)
+                    set_status(t, "NEEDS_FIX", msg)
+                    out += after_failure(cfg, t, fix, count=False, paused=bool(st.data.get("paused")))
+                else:  # NEEDS_FIX / INTERRUPTED: the next worker reads the new brief
+                    note(t, f"FIX: {msg}; {todo} (brief section {cid})")
+        else:
+            raise SystemExit(f"error: unknown action {a.action}")
+    print("\n".join(out))
+    print_next(root)
+
+
+def cmd_stubs_done(a, root):
+    """A worker reported STATUS: STUBS: record its stub commit, so the callers of its `--stubs`
+    contracts can start from it (or move onto it after a contract change), and resume it."""
+    with State(root) as st:
+        t = st.get(a.id)
+        mine = [c for c in contracts_of(st, t["id"], "implementer") if c.get("stubs")]
+        if not mine:
+            raise SystemExit(f"error: {t['id']} implements no --stubs contract")
+        if t["status"] not in ("RUNNING", "BLOCKED"):
+            raise SystemExit(f"error: {t['id']} is {t['status']}, expected RUNNING")
+        r = git(["rev-parse", "--verify", "--quiet", f"{a.commit}^{{commit}}"], root, check=False)
+        sha = r.stdout.strip()
+        if r.returncode != 0 or not sha:
+            raise SystemExit(f"error: no commit {a.commit}")
+        if not is_ancestor(root, sha, t["branch"]):
+            raise SystemExit(f"error: {sha[:10]} is not on {t['branch']}; the stub commit must be on the task branch")
+        t["agent"] = a.agent
+        if a.worktree:
+            t["worktree"] = os.path.normpath(a.worktree)
+        out = []
+        for c in mine:
+            old, c["stub_commit"] = c.get("stub_commit"), sha
+            note(t, f"stub commit {sha[:10]} for {c['id']} v{c['version']}")
+            out.append(f"OK {t['id']}: stub commit {sha[:10]} recorded for {c['id']}")
+            if not old or old == sha:
+                continue
+            for x in c["callers"]:
+                u = st.tasks.get(x)
+                if not u or u["status"] in TERMINAL or u.get("stub_base") != old:
+                    continue
+                u["stub_base"] = sha
+                fix = (f"{c['id']} stubs moved to {sha[:10]}: in your worktree run `git rebase --onto {sha} {old}`, "
+                       f"then make your code match {c['id']} v{c['version']}")
+                note(u, "FIX: " + fix)
+                if u["status"] in ("RUNNING", "BLOCKED"):
+                    out.append(tell_worker(u, fix))
+        out.append(f"RESUME-WORKER {a.agent} {t['id']}: stub commit recorded; now write the real implementation "
+                   "and report DONE as usual")
+    print("\n".join(out))
+    print_next(root, t["id"], out)
+
+
 def cmd_claim(a, root):
     cfg = load_config(root)
+    if a.resource == "contract":
+        raise SystemExit("error: `NEEDS: contract` is not a resource: the worker needs a contract change; "
+                         "see `dispatcher protocol contracts` (Changing a contract)")
     with State(root) as st:
         t = st.get(a.id)
         if a.resource not in cfg["exclusive_resources"]:
@@ -1102,16 +1434,19 @@ def cmd_claim(a, root):
         if a.resource in t["claims"]:
             print(f"OK {t['id']} already holds {a.resource}")
             return
-        h = holders(st, a.resource, exclude=t["id"])
-        if len(h) >= capacity(cfg, a.resource):
+        why = None if a.force else lock_conflict(st, cfg, t, a.resource)
+        if why:
             if t["status"] == "RUNNING":
-                set_status(t, "BLOCKED", f"needs {a.resource} (held by {', '.join(h)})")
+                set_status(t, "BLOCKED", f"needs {a.resource} ({why})")
             t["waiting_for"] = a.resource
-            print(f"WAIT {t['id']}: {a.resource} held by {', '.join(h)} -> BLOCKED")
+            print(f"WAIT {t['id']}: {why} -> BLOCKED")
+            dl = deadlock_line(st, cfg, t, a.resource, f"dispatcher claim {t['id']} {a.resource} --force")
+            if dl:
+                print(dl)
             return
         t["claims"].append(a.resource)
         t.pop("waiting_for", None)
-        note(t, f"claimed {a.resource}")
+        note(t, f"claimed {a.resource}" + (" (forced past the lock by the user)" if a.force else ""))
         if t["status"] == "BLOCKED":
             set_status(t, "RUNNING", f"got {a.resource}")
         print(f"OK {t['id']} now holds {a.resource}")
@@ -1138,12 +1473,18 @@ def rebase_task(root, t):
     cur = git(["rev-parse", "--abbrev-ref", "HEAD"], wt).stdout.strip()
     if cur != t["branch"]:
         return False, f"worktree is on {cur}, expected {t['branch']}"
-    r = git(["rebase", t["target"]], wt, check=False)
+    sb = t.get("stub_base")
+    onto = sb and is_ancestor(wt, sb, "HEAD")
+    # Started from another task's stub commit: replay only this task's own commits; the target now
+    # has the real code, so the stubs must not be applied on top of it.
+    r = git(["rebase", "--onto", t["target"], sb] if onto else ["rebase", t["target"]], wt, check=False)
     if r.returncode != 0:
         files = git(["diff", "--name-only", "--diff-filter=U"], wt, check=False).stdout.split()
         git(["rebase", "--abort"], wt, check=False)
         return False, f"rebase onto {t['target']} conflicts in: {', '.join(files) or '(see git)'}"
-    return True, f"rebased onto {t['target']}"
+    if sb:
+        t["stub_base"] = None
+    return True, f"rebased onto {t['target']}" + (f" (dropped stub commit {sb[:10]})" if onto else "")
 
 
 def after_failure(cfg, t, msg, count=True, paused=False):
@@ -1185,7 +1526,11 @@ def cmd_worker_done(a, root):
         if a.orig_branch:
             t["orig_branch"] = a.orig_branch
         note(t, f"worker {a.agent} done")
-        ok, msg = rebase_task(root, t)
+        pending = after_pending(st, t)
+        if t.get("stub_base") and pending:
+            ok, msg = True, f"kept on stub commit {t['stub_base'][:10]} until {', '.join(pending)} merges"
+        else:
+            ok, msg = rebase_task(root, t)
         if not ok:
             set_status(t, "NEEDS_FIX", msg)
             note(t, "FIX: " + msg)
@@ -1195,7 +1540,7 @@ def cmd_worker_done(a, root):
             t["reviewer"] = None
             out = [f"OK {t['id']}: {msg}", f"{t['id']} REVIEW"] + (
                 ["(dispatcher paused: the reviewer spawns after `dispatcher unpause`)"]
-                if st.data.get("paused") else reviewer_spawn(root, cfg, t))
+                if st.data.get("paused") else reviewer_spawn(root, cfg, t, st))
         else:
             set_status(t, "READY")
             out = [f"OK {t['id']}: {msg}", f"{t['id']} READY"]
@@ -1243,7 +1588,9 @@ def cmd_resources(a, root):
 
 
 def undeclared(root, cfg, t, ref):
-    files = git(["diff", "--name-only", f"{t['target']}...{ref}"], root).stdout.split()
+    base = range_base(root, t, ref)
+    rng = f"{base}...{ref}" if base == t["target"] else f"{base}..{ref}"
+    files = git(["diff", "--name-only", rng], root).stdout.split()
     return {r: f for r, f in resources_for(cfg, files).items() if r not in t["claims"]}
 
 
@@ -1377,12 +1724,20 @@ def next_lines(root, cfg, skip=None):
                  "unpause` once the user says the limits have reset"] if paused else []
         for t in ts:
             s = t["status"]
+            gone_after = [x for x in t.get("after") or [] if st.tasks.get(x, {}).get("status") == "CANCELLED"]
+            if gone_after and s not in TERMINAL:
+                lines.append(f"ASK-USER {t['id']}: runs --after {', '.join(gone_after)}, which was cancelled; drop "
+                             f"it (`dispatcher set {t['id']} after=`) or cancel this task?")
+                continue
             if s == "QUEUED":
                 gone = [x for x in t.get("depends_on", []) if st.tasks.get(x, {}).get("status") == "CANCELLED"]
                 why = blockers(st, cfg, t)
                 if gone:
                     lines.append(f"ASK-USER {t['id']}: depends on {', '.join(gone)}, which was cancelled; drop "
                                  f"the dependency (`dispatcher set {t['id']} depends=`) or cancel this task?")
+                elif why and not paused and any(lock_deadlock(st, cfg, t, r) for r in t["claims"]):
+                    lines += [x for x in (deadlock_line(st, cfg, t, r, f"dispatcher start {t['id']} --force")
+                                          for r in t["claims"]) if x]
                 elif why or paused:
                     lines.append(f"wait  {t['id']}: {'; '.join(why) or 'paused'}")
                 else:
@@ -1390,12 +1745,17 @@ def next_lines(root, cfg, skip=None):
             elif paused and s in ("BLOCKED", "REVIEW", "NEEDS_FIX", "INTERRUPTED"):
                 continue  # every action here spawns or resumes an agent
             elif s == "BLOCKED" and t.get("waiting_for"):
-                h = holders(st, t["waiting_for"], exclude=t["id"])
-                if len(h) < capacity(cfg, t["waiting_for"]):
-                    lines.append(f"CLAIM {t['id']} {t['waiting_for']} (now free; then resume worker)")
+                res = t["waiting_for"]
+                dl = deadlock_line(st, cfg, t, res, f"dispatcher claim {t['id']} {res} --force")
+                if dl:
+                    lines.append(dl)
+                elif not lock_conflict(st, cfg, t, res):
+                    lines.append(f"CLAIM {t['id']} {res} (now free; then resume worker)")
             elif s == "REVIEW" and not t.get("reviewer"):
                 lines.append(f"REVIEW {t['id']} (spawn reviewer)")
-                lines += reviewer_spawn(root, cfg, t)
+                lines += reviewer_spawn(root, cfg, t, st)
+            elif s == "READY" and after_pending(st, t):
+                lines.append(f"wait  {t['id']}: merges after {', '.join(after_pending(st, t))}")
             elif s == "READY" and not integrating and (t.get("approved") or not confirm):
                 lines.append(f"INTEGRATE {t['id']}")
                 integrating = [t]  # only one at a time
@@ -1415,10 +1775,28 @@ def next_lines(root, cfg, skip=None):
     return lines
 
 
+def after_component(st, tid):
+    """Tasks tied to `tid` by `--after` links in either direction (transitively), not yet merged
+    or cancelled. They are one feature: approved together, merged in link order."""
+    live = {x["id"]: x for x in st.tasks.values() if x["status"] not in TERMINAL}
+    seen, todo = set(), [tid]
+    while todo:
+        x = todo.pop()
+        if x in seen or x not in live:
+            continue
+        seen.add(x)
+        todo += live[x].get("after") or []
+        todo += [y["id"] for y in live.values() if x in (y.get("after") or [])]
+    seen.discard(tid)
+    return [live[x] for x in sorted(seen)]
+
+
 def approval_lines(root, st):
     """`integration: confirm`: READY tasks the user hasn't approved, one APPROVE line per group.
-    A group is tasks sharing a backlog entry or main area; it waits while a task of the same
-    backlog entry is still being worked on, so a feature is approved once, as a whole."""
+    A group is tasks sharing a backlog entry, a main area, or a `--depends`/`--after` link. It waits
+    while a task of the same backlog entry, or one tied to it by `--after`, is still being worked
+    on, so a feature is approved once, as a whole. Queued or blocked tasks don't hold it up: they
+    may be waiting for this group to merge (a `--depends` link, or a lock the group holds)."""
     ready = sorted((t for t in st.tasks.values() if t["status"] == "READY" and not t.get("approved")),
                    key=lambda t: t["id"])
     parent = {t["id"]: t["id"] for t in ready}
@@ -1430,7 +1808,8 @@ def approval_lines(root, st):
     first = {}
     for t in ready:
         keys = ([("backlog", t["backlog_item"])] if t.get("backlog_item") else []) + \
-               ([("area", t["areas"][0])] if t.get("areas") else [])
+               ([("area", t["areas"][0])] if t.get("areas") else []) + \
+               [("link", x) for x in [t["id"]] + (t.get("after") or []) + (t.get("depends_on") or [])]
         for k in keys:
             if k in first:
                 parent[find(t["id"])] = find(first[k])
@@ -1448,13 +1827,23 @@ def approval_lines(root, st):
         if busy:
             lines.append(f"wait  {ids}: approval waits for {', '.join(busy)} (same backlog entry)")
             continue
+        mine = {t["id"] for t in g}
+        linked = {x["id"]: x for t in g for x in after_component(st, t["id"])
+                  if x["id"] not in mine and not (x["status"] == "READY" and x.get("approved"))}
+        busy = [f"{x['id']} ({x['status']})" for _, x in sorted(linked.items())
+                if x["status"] in ("RUNNING", "REVIEW", "NEEDS_FIX", "INTERRUPTED")]
+        if busy:
+            lines.append(f"wait  {ids}: approval waits for {', '.join(busy)} (linked by --after)")
+            continue
         n = [0, 0, 0]
         for t in g:
-            out = git(["diff", "--shortstat", f"{t['target']}...{t['branch']}"], root, check=False).stdout
+            out = git(["diff", "--shortstat", f"{range_base(root, t)}...{t['branch']}"], root, check=False).stdout
             for i, word in enumerate(("file", "insertion", "deletion")):
                 m = re.search(rf"(\d+) {word}", out)
                 n[i] += int(m.group(1)) if m else 0
-        tag = f" [{','.join(items)}]" if items else ""
+        cids = sorted({c["id"] for t in g for c in contracts_of(st, t["id"])}, key=lambda c: int(c[1:]))
+        tags = items + cids
+        tag = f" [{','.join(tags)}]" if tags else ""
         titles = "; ".join((t.get("title") or t["desc"].splitlines()[0])[:70] for t in g)
         lines.append(f"APPROVE {ids}{tag}: {titles} (+{n[1]} -{n[2]}, {n[0]} files)")
     return lines
@@ -1511,6 +1900,8 @@ def cmd_status(a, root):
         print("no active tasks")
     for t in active:
         extra = f" waiting_for={t['waiting_for']}" if t.get("waiting_for") else ""
+        if t.get("after") and t["status"] not in TERMINAL:
+            extra += f" after={','.join(t['after'])}"
         last = t["notes"][-1].split(" ", 1)[1] if t.get("notes") else ""
         label = t["status"] + (" (awaiting approval)" if t["status"] == "READY" and cfg["integration"] == "confirm"
                                and not t.get("approved") else "")
@@ -2064,6 +2455,7 @@ def main():
     for name in ("new", "dispatch"):
         p = sp.add_parser(name); p.add_argument("desc"); p.add_argument("--claims")
         p.add_argument("--no-qc", action="store_true"); p.add_argument("--depends")
+        p.add_argument("--after", help="start now, merge only after these tasks (comma-separated)")
         p.add_argument("--qc", action="store_true", help="force review even for types that skip it by default")
         p.add_argument("--type", default="feature", help=",".join(TASK_TYPES))
         p.add_argument("--areas", help="comma-separated areas, e.g. notifications,database")
@@ -2072,7 +2464,9 @@ def main():
         p.add_argument("--hard", action="store_true", help="use the `hard` model for its worker and reviewer")
         p.add_argument("--tdd", action="store_true", help="test-first even if the type doesn't default to it")
         p.add_argument("--no-tdd", action="store_true", help="no test-first even for a fix")
-    for name in ("start", "brief", "rebase", "check-diff", "salvage", "integrate", "respawn"):
+    p = sp.add_parser("start"); p.add_argument("id")
+    p.add_argument("--force", action="store_true", help="the user agreed to break a lock deadlock")
+    for name in ("brief", "rebase", "check-diff", "salvage", "integrate", "respawn"):
         sp.add_parser(name).add_argument("id")
     p = sp.add_parser("worker-done", help="a worker reported DONE: record, rebase, move on")
     p.add_argument("id"); p.add_argument("--agent", required=True); p.add_argument("--worktree", required=True)
@@ -2122,7 +2516,15 @@ def main():
     p.add_argument("action", choices=["add", "accept", "hello", "rm", "list", "candidates"])
     p.add_argument("--checkout"); p.add_argument("--agent"); p.add_argument("--branch")
     p = sp.add_parser("set"); p.add_argument("id"); p.add_argument("pairs", nargs="+")
+    p = sp.add_parser("contract", help="signatures one task implements and others call (add | set | show)")
+    p.add_argument("action", choices=["add", "set", "show"]); p.add_argument("args", nargs="*")
+    p.add_argument("--implementer"); p.add_argument("--callers")
+    p.add_argument("--stubs", action="store_true", help="typed code: callers start from the implementer's stub commit")
+    p = sp.add_parser("stubs-done", help="a worker reported STATUS: STUBS")
+    p.add_argument("id"); p.add_argument("--commit", required=True); p.add_argument("--agent", required=True)
+    p.add_argument("--worktree")
     p = sp.add_parser("claim"); p.add_argument("id"); p.add_argument("resource")
+    p.add_argument("--force", action="store_true", help="the user agreed to break a lock deadlock")
     p = sp.add_parser("resources"); p.add_argument("files", nargs="+")
     p = sp.add_parser("reconcile"); p.add_argument("--source", default="manual",
                                                     choices=["startup", "resume", "manual"])
