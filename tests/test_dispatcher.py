@@ -529,6 +529,220 @@ class Depends(Base):
         self.assertIn("START T002", self.cli("next"))
 
 
+class After(Base):
+    def done(self, tid, wt):
+        return self.cli("worker-done", tid, "--agent", f"a-{tid}", "--worktree", wt)
+
+    def test_starts_now_and_merges_after_upstream(self):
+        self.cli("dispatch", "impl", "--no-qc")
+        out = self.cli("dispatch", "caller", "--no-qc", "--after", "t001")
+        self.assertIn("OK T002 RUNNING", out)  # starts while T001 is still running
+        self.assertEqual(self.board()["tasks"]["T002"]["after"], ["T001"])
+        self.assertIn("T002 READY", self.done("T002", self.fake_worker("T002", {"c.txt": "c\n"})))
+        out = self.cli("next")
+        self.assertIn("wait  T002: merges after T001 (RUNNING)", out)
+        self.assertNotIn("INTEGRATE T002", out)
+        self.assertIn("WAIT T002: merges after T001", self.cli("integrate", "T002", code=2))
+        self.assertIn("after=T001", self.cli("status"))
+        self.done("T001", self.fake_worker("T001", {"i.txt": "i\n"}))
+        self.assertIn("DONE T001", self.cli("integrate", "T001"))
+        self.assertIn("INTEGRATE T002", self.cli("next"))
+        self.assertIn("DONE T002", self.cli("integrate", "T002"))
+
+    def test_cycle_cancel_and_shared_lock(self):
+        self.cli("new", "a", "--claims", "db")
+        out = self.cli("new", "b", "--claims", "db", "--after", "T001")
+        self.assertIn("WARNING: T002 and T001 both claim db", out)
+        self.assertIn("cycle", self.cli("set", "T001", "after=T002", code=1))
+        self.assertIn("cycle", self.cli("set", "T001", "depends=T002", code=1))
+        self.cli("set", "T001", "status=CANCELLED")
+        self.assertIn("ASK-USER T002: runs --after T001, which was cancelled", self.cli("next"))
+        self.cli("set", "T002", "after=")
+        self.assertIn("START T002", self.cli("next"))
+
+
+class AfterApproval(Base):
+    CONFIG = {"integration": "confirm"}
+
+    def test_linked_tasks_are_approved_together(self):
+        self.cli("dispatch", "impl", "--no-qc", "--areas", "x")
+        self.cli("dispatch", "caller", "--no-qc", "--areas", "y", "--after", "T001")
+        self.cli("worker-done", "T001", "--agent", "a1", "--worktree", self.fake_worker("T001", {"i.txt": "i\n"}))
+        out = self.cli("next")
+        self.assertIn("wait  T001: approval waits for T002 (RUNNING) (linked by --after)", out)
+        self.assertNotIn("APPROVE", out)
+        self.cli("worker-done", "T002", "--agent", "a2", "--worktree", self.fake_worker("T002", {"c.txt": "c\n"}))
+        self.assertIn("APPROVE T001,T002: impl; caller", self.cli("next"))
+
+
+class AfterLocks(Base):
+    """A task that merges after another must never sit on a lock that the other still needs."""
+
+    def test_caller_first_cannot_take_a_lock_its_upstream_needs(self):
+        self.cli("new", "impl", "--claims", "db")  # queued, not started yet
+        out = self.cli("dispatch", "caller", "--claims", "db", "--after", "T001")
+        self.assertIn("WAIT T002: db reserved for T001 (merges first)", out)
+        self.assertIn("OK T001 RUNNING", self.cli("start", "T001"))
+        self.assertIn("wait  T002: db held by T001", self.cli("next"))
+
+    def test_upstream_first_holds_the_lock_and_caller_waits(self):
+        self.cli("dispatch", "impl", "--claims", "db")
+        self.assertIn("WAIT T002: db held by T001", self.cli("dispatch", "caller", "--claims", "db", "--after", "T001"))
+
+    def test_late_claim_by_caller_is_reserved_for_upstream(self):
+        self.cli("new", "impl", "--claims", "db")
+        self.cli("dispatch", "caller", "--after", "T001")
+        self.assertIn("WAIT T002: db reserved for T001 (merges first) -> BLOCKED", self.cli("claim", "T002", "db"))
+        self.assertNotIn("CLAIM T002", self.cli("next"))  # db is free, but T001 needs it first
+
+    def test_mixed_chain_reserves_for_every_prerequisite(self):
+        self.cli("new", "base", "--claims", "db")
+        self.cli("new", "middle", "--depends", "T001")
+        out = self.cli("dispatch", "top", "--claims", "db", "--after", "T002")
+        self.assertIn("WAIT T003: db reserved for T001 (merges first)", out)
+
+    def test_late_claim_by_upstream_held_by_caller_asks_the_user(self):
+        self.cli("dispatch", "impl")
+        self.cli("dispatch", "caller", "--claims", "db", "--after", "T001")  # T001 claimed nothing
+        out = self.cli("claim", "T001", "db")
+        self.assertIn("WAIT T001: db held by T002 -> BLOCKED", out)
+        self.assertIn("ASK-USER T001: needs db, held by T002, which can only merge after T001", out)
+        self.assertIn("ASK-USER T001: needs db", self.cli("next"))
+        self.assertIn("OK T001 now holds db", self.cli("claim", "T001", "db", "--force"))
+
+    def test_queued_upstream_behind_its_own_caller_asks_the_user(self):
+        self.cli("new", "impl", "--claims", "db")
+        self.cli("dispatch", "caller", "--claims", "db")  # takes db before the link exists
+        self.cli("set", "T002", "after=T001")
+        self.assertIn("ASK-USER T001: needs db, held by T002", self.cli("next"))
+        self.assertIn("dispatcher start T001 --force", self.cli("start", "T001"))
+        self.assertIn("OK T001 RUNNING", self.cli("start", "T001", "--force"))
+
+
+class AfterLocksApproval(Base):
+    CONFIG = {"integration": "confirm"}
+
+    def test_upstream_with_shared_lock_is_approved_without_waiting_for_its_caller(self):
+        self.cli("dispatch", "impl", "--no-qc", "--claims", "db")
+        self.assertIn("WAIT T002", self.cli("dispatch", "caller", "--no-qc", "--claims", "db", "--after", "T001"))
+        self.cli("worker-done", "T001", "--agent", "a1", "--worktree", self.fake_worker("T001", {"i.txt": "i\n"}))
+        out = self.cli("next")
+        self.assertIn("APPROVE T001", out)  # T002 is queued on T001's lock: waiting for it would deadlock
+        self.assertNotIn("approval waits", out)
+
+
+CONTRACT = '''## Contract C1
+def f(x: int) -> int:
+    """x: any int. Returns x + 1. Never raises."""
+'''
+
+
+class Contracts(Base):
+    def contract_file(self, text=CONTRACT, name="c.md"):
+        path = os.path.join(self.tmp, name)
+        write(path, text)
+        return path
+
+    def test_add_writes_briefs_and_change_reaches_every_task(self):
+        self.cli("new", "impl", "--no-qc")
+        self.cli("new", "caller", "--no-qc")
+        out = self.cli("contract", "add", self.contract_file(), "--implementer", "T001", "--callers", "T002")
+        self.assertIn("OK C1 v1: T001 implements, T002 call", out)
+        self.assertIn("T002 now merges after T001", out)
+        self.assertEqual(self.board()["tasks"]["T002"]["after"], ["T001"])
+        self.cli("start", "T001")
+        self.cli("start", "T002")
+        b1, b2 = self.cli("brief", "T001"), self.cli("brief", "T002")
+        self.assertIn("## Contract you implement: C1 v1", b1)
+        self.assertIn("Called by T002", b1)
+        self.assertIn("def f(x: int) -> int:", b1)
+        self.assertIn("## Contract you code against: C1 v1 (implemented by T001, RUNNING)", b2)
+        self.assertIn("NOT in your worktree", b2)
+        self.cli("worker-done", "T002", "--agent", "a2", "--worktree", self.fake_worker("T002", {"c.txt": "c\n"}))
+        out = self.cli("contract", "set", "C1", self.contract_file(CONTRACT.replace("x + 1", "x + 2"), "c2.md"))
+        self.assertIn("OK C1 v2 recorded", out)
+        self.assertIn("MESSAGE-WORKER T001: contract C1 changed to v2", out)  # running, agent not known yet
+        self.assertIn("RESUME-WORKER a2 T002: contract C1 changed to v2", out)  # was READY: back to its worker
+        self.assertEqual(self.board()["tasks"]["T002"]["status"], "RUNNING")
+        self.assertIn("C1 v2", self.cli("brief", "T001"))
+        self.assertIn("x + 2", self.cli("contract", "show", "C1"))
+        self.assertEqual(self.board()["contracts"]["C1"]["history"][0]["version"], 1)
+
+    def test_refusals(self):
+        self.cli("dispatch", "impl")
+        self.cli("dispatch", "caller")
+        f = self.contract_file()
+        self.assertIn("already started", self.cli("contract", "add", f, "--implementer", "T001", "--callers",
+                                                  "T002", "--stubs", code=1))
+        self.assertIn("own contract", self.cli("contract", "add", f, "--implementer", "T001", "--callers",
+                                               "T001", code=1))
+        self.assertIn("implements no --stubs", self.cli("stubs-done", "T001", "--commit", "HEAD", "--agent", "a",
+                                                        code=1))
+
+
+class Stubs(Base):
+    def commit_in(self, wt, files, msg):
+        for name, text in files.items():
+            write(os.path.join(wt, name), text)
+        git(wt, "add", "-A")
+        git(wt, "commit", "-qm", msg)
+        return git(wt, "rev-parse", "HEAD")
+
+    def stub_pair(self):
+        self.cli("new", "impl", "--no-qc")
+        self.cli("new", "caller", "--no-qc")
+        path = os.path.join(self.tmp, "c.md")
+        write(path, CONTRACT)
+        self.cli("contract", "add", path, "--implementer", "T001", "--callers", "T002", "--stubs")
+
+    def test_caller_starts_from_stub_commit_and_merges_without_it(self):
+        self.stub_pair()
+        self.assertIn("Stubs first", self.cli("brief", "T001"))
+        self.assertIn("wait  T002: waiting for C1 stubs from T001", self.cli("next"))
+        self.cli("start", "T001")
+        wt1 = self.fake_worker("T001", {"lib.txt": "stub\n"})
+        stub = git(wt1, "rev-parse", "HEAD")
+        out = self.cli("stubs-done", "T001", "--commit", stub[:10], "--agent", "a1", "--worktree", wt1)
+        self.assertIn(f"OK T001: stub commit {stub[:10]} recorded for C1", out)
+        self.assertIn("RESUME-WORKER a1 T001: stub commit recorded", out)
+        self.assertIn("START T002", out)
+        self.cli("start", "T002")
+        t2 = self.board()["tasks"]["T002"]
+        self.assertEqual((t2["base_commit"], t2["stub_base"]), (stub, stub))
+        self.assertIn("## Stub base", self.cli("brief", "T002"))
+        self.assertIn(f"stub commit is {stub[:10]}", self.cli("brief", "T001"))
+        wt2 = self.fake_worker("T002", {"use.txt": "uses f\n"})  # starts from the stub commit
+        self.assertTrue(os.path.exists(os.path.join(wt2, "lib.txt")))
+        out = self.cli("worker-done", "T002", "--agent", "a2", "--worktree", wt2)
+        self.assertIn(f"kept on stub commit {stub[:10]} until T001 (RUNNING) merges", out)
+        self.assertIn("T002 READY", out)
+        self.assertEqual(self.cli("check-diff", "T002").strip(), "OK no undeclared exclusive resources")
+        self.commit_in(wt1, {"lib.txt": "real\n"}, "feat(core): real f")
+        self.commit_main("f.txt", "moved\n")  # main moves on while both work
+        self.cli("worker-done", "T001", "--agent", "a1", "--worktree", wt1)
+        self.assertIn("DONE T001", self.cli("integrate", "T001"))
+        self.assertIn("DONE T002", self.cli("integrate", "T002"))
+        with open(os.path.join(self.root, "lib.txt"), encoding="utf-8") as f:
+            self.assertEqual(f.read(), "real\n")
+        self.assertTrue(os.path.exists(os.path.join(self.root, "use.txt")))
+        files = git(self.root, "show", "--name-only", "--format=", "HEAD").split()
+        self.assertIn("use.txt", files)
+        self.assertNotIn("lib.txt", files)  # the stub commit was dropped, not replayed over the real code
+
+    def test_moved_stubs_tell_running_callers_to_rebase(self):
+        self.stub_pair()
+        self.cli("start", "T001")
+        wt1 = self.fake_worker("T001", {"lib.txt": "stub\n"})
+        old = git(wt1, "rev-parse", "HEAD")
+        self.cli("stubs-done", "T001", "--commit", old, "--agent", "a1", "--worktree", wt1)
+        self.cli("start", "T002")
+        new = self.commit_in(wt1, {"lib.txt": "stub v2\n"}, "chore(core): stubs for C1 v2")
+        out = self.cli("stubs-done", "T001", "--commit", new, "--agent", "a1", "--worktree", wt1)
+        self.assertIn(f"MESSAGE-WORKER T002: C1 stubs moved to {new[:10]}: in your worktree run "
+                      f"`git rebase --onto {new} {old}`", out)
+        self.assertEqual(self.board()["tasks"]["T002"]["stub_base"], new)
+
+
 class Cleanup(Base):
     def test_keeps_dirty_worktree_and_unmerged_cancelled_branch(self):
         self.cli("dispatch", "x")
