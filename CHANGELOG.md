@@ -1,0 +1,16 @@
+# Changelog
+
+Notable changes to the dispatcher plugin. Versions match `.claude-plugin/plugin.json`.
+
+## Unreleased
+
+## [0.14.0] - 2026-11-20
+
+### Added
+- `review` Project ## Reviewers rules from .claude/dispatcher.md reach both workers and reviewers uncapped in task briefs; workers self-check them before DONE and reviewers check each rule.
+- `dispatcher` `--after T012` starts a task right away and merges it only after T012; cycles over `--depends` and `--after` are refused, a cancelled upstream asks the user, and tasks linked by `--after` are approved as one group. A task never takes a lock an unmerged prerequisite still needs; when a link already makes two tasks wait on each other's lock, the user is asked and `claim`/`start --force` breaks it.
+- `dispatcher` Contracts (`dispatcher contract add|set|show`): signatures one task implements and others call while both run, written into each side's brief; a change reaches running workers and sends finished ones back with a rewritten brief. A contract keeps its callers merging after the implementer by itself (`contract detach` drops that), and a verdict from an older review round is refused. Splits are shown to the user before dispatch (`dispatcher protocol contracts`).
+- `dispatcher` `--stubs` contracts for typed code: the implementer commits empty stubs first (`STATUS: STUBS`, `dispatcher stubs-done`), callers start from that commit, and the integrator drops it with `git rebase --onto` once the real code is merged. Callers wait for stubs of the current contract version, start from the target once the implementer has merged, and are moved onto new stubs only when their branch has them; a conflict names the exact `--onto` command, and a test-first implementer goes stubs, failing tests, change.
+
+### Changed
+- `review` Workers and reviewers search for existing implementations and compare significant additions for reuse, with severity based on divergence risk, impact and upkeep cost. Reviewer reports include REUSE evidence.
