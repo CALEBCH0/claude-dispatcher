@@ -861,6 +861,39 @@ class StubsStage3(StubHelpers):
         self.cli("cleanup")
         self.assertEqual(git(self.root, "for-each-ref", "refs/dispatcher"), "")
 
+    def test_contract_change_after_the_implementers_branch_was_rebased(self):
+        self.stub_pair()
+        self.cli("start", "T001")
+        wt1 = self.fake_worker("T001", {"lib.txt": "stub\n"})
+        s1 = git(wt1, "rev-parse", "HEAD")
+        self.cli("stubs-done", "T001", "--commit", s1, "--agent", "a1", "--worktree", wt1)
+        self.cli("start", "T002")
+        wt2 = self.fake_worker("T002", {"use.txt": "uses f\n"})
+        self.commit_in(wt1, {"lib.txt": "real v1\n"}, "feat(core): real f")
+        self.commit_main("f.txt", "moved\n")
+        self.cli("worker-done", "T001", "--agent", "a1", "--worktree", wt1)  # rebased onto main: S1 rewritten
+        self.assertNotIn(s1, git(self.root, "rev-list", "dispatch/T001"))
+        f2 = os.path.join(self.tmp, "c2.md")
+        write(f2, CONTRACT.replace("x + 1", "x + 2"))
+        out = self.cli("contract", "set", "C1", f2)
+        self.assertIn("RESUME-WORKER a1 T001: contract C1 changed to v2", out)  # READY -> back to its worker
+        self.assertIn("report `STATUS: STUBS`", out)
+        s1v2 = self.commit_in(wt1, {"lib.txt": "real v2\n"}, "chore(core): stubs for C1 v2")
+        out = self.cli("stubs-done", "T001", "--commit", s1v2, "--agent", "a1", "--worktree", wt1)
+        # T002 still sits on the ORIGINAL stub commit, which T001's branch no longer contains
+        self.assertIn(f"MESSAGE-WORKER T002: C1 stubs moved to {s1v2[:10]}: in your worktree run "
+                      f"`git rebase --onto {s1v2} {s1}`", out)
+        self.assertEqual(self.board()["tasks"]["T002"]["stub_base"], s1)
+        git(wt2, "rebase", "-q", "--onto", s1v2, s1)
+        self.assertIn(f"kept on stub commit {s1v2[:10]}", self.cli("worker-done", "T002", "--agent", "a2", "--worktree", wt2))
+        self.cli("worker-done", "T001", "--agent", "a1", "--worktree", wt1)
+        self.assertIn("DONE T001", self.cli("integrate", "T001"))
+        self.assertIn("DONE T002", self.cli("integrate", "T002"))
+        self.assertEqual(self.read(self.root, "lib.txt"), "real v2\n")
+        files = git(self.root, "show", "--name-only", "--format=", "HEAD").split()
+        self.assertIn("use.txt", files)
+        self.assertNotIn("lib.txt", files)  # neither stub commit was replayed
+
     def test_callers_of_a_merged_implementer_start_from_the_target(self):
         self.stub_pair()
         self.cli("start", "T001")
