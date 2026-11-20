@@ -742,7 +742,7 @@ class ContractOrder(Contracts):
         self.assertEqual(self.board()["contracts"]["C1"]["version"], 1)
 
 
-class Stubs(Base):
+class StubHelpers(Base):
     def commit_in(self, wt, files, msg):
         for name, text in files.items():
             write(os.path.join(wt, name), text)
@@ -757,10 +757,28 @@ class Stubs(Base):
         write(path, CONTRACT)
         self.cli("contract", "add", path, "--implementer", "T001", "--callers", "T002", "--stubs")
 
+    def worktree(self, tid, resume=False):
+        """A worker's worktree: on the task branch at its base commit, or on the existing branch."""
+        self.agents += 1
+        wt = os.path.join(self.root, ".claude", "worktrees", f"agent-{tid}-{self.agents}")
+        t = self.board()["tasks"][tid]
+        git(self.root, "worktree", "add", "-q", wt, "-b", f"worktree-agent-{tid}-{self.agents}")
+        if resume:
+            git(wt, "checkout", "-q", t["branch"])
+        else:
+            git(wt, "checkout", "-qB", t["branch"], t["base_commit"])
+        return wt
+
+    def read(self, *parts):
+        with open(os.path.join(*parts), encoding="utf-8") as f:
+            return f.read()
+
+
+class Stubs(StubHelpers):
     def test_caller_starts_from_stub_commit_and_merges_without_it(self):
         self.stub_pair()
         self.assertIn("Stubs first", self.cli("brief", "T001"))
-        self.assertIn("wait  T002: waiting for C1 stubs from T001", self.cli("next"))
+        self.assertIn("wait  T002: waiting for C1 v1 stubs from T001", self.cli("next"))
         self.cli("start", "T001")
         wt1 = self.fake_worker("T001", {"lib.txt": "stub\n"})
         stub = git(wt1, "rev-parse", "HEAD")
@@ -802,7 +820,191 @@ class Stubs(Base):
         out = self.cli("stubs-done", "T001", "--commit", new, "--agent", "a1", "--worktree", wt1)
         self.assertIn(f"MESSAGE-WORKER T002: C1 stubs moved to {new[:10]}: in your worktree run "
                       f"`git rebase --onto {new} {old}`", out)
-        self.assertEqual(self.board()["tasks"]["T002"]["stub_base"], new)
+        t2 = self.board()["tasks"]["T002"]  # asked to move; the board records the move once it happened
+        self.assertEqual((t2["stub_base"], t2["stub_target"]), (old, new))
+
+
+class StubsStage3(StubHelpers):
+    def test_three_task_chain_merges_in_order_without_any_stubs(self):
+        for name in ("store", "service", "command"):
+            self.cli("new", name, "--no-qc")
+        f = os.path.join(self.tmp, "c.md")
+        write(f, CONTRACT)
+        self.cli("contract", "add", f, "--implementer", "T001", "--callers", "T002", "--stubs")
+        self.cli("contract", "add", f, "--implementer", "T002", "--callers", "T003", "--stubs")
+        self.cli("start", "T001")
+        wt1 = self.fake_worker("T001", {"lib1.txt": "stub\n"})
+        self.cli("stubs-done", "T001", "--commit", git(wt1, "rev-parse", "HEAD"), "--agent", "a1", "--worktree", wt1)
+        self.assertIn("waiting for C2 v1 stubs from T002", self.cli("next"))
+        self.cli("start", "T002")
+        wt2 = self.fake_worker("T002", {"lib2.txt": "stub\n"})
+        s2 = git(wt2, "rev-parse", "HEAD")
+        self.cli("stubs-done", "T002", "--commit", s2, "--agent", "a2", "--worktree", wt2)
+        self.cli("start", "T003")
+        self.assertEqual(self.board()["tasks"]["T003"]["stub_base"], s2)
+        wt3 = self.fake_worker("T003", {"use.txt": "uses both\n"})
+        self.assertTrue(os.path.exists(os.path.join(wt3, "lib1.txt")) and os.path.exists(os.path.join(wt3, "lib2.txt")))
+        self.commit_in(wt1, {"lib1.txt": "real1\n"}, "feat(core): real 1")
+        self.commit_in(wt2, {"lib2.txt": "real2\n"}, "feat(core): real 2")
+        self.commit_main("f.txt", "moved\n")
+        self.assertIn("until T002 (RUNNING) merges", self.cli("worker-done", "T003", "--agent", "a3", "--worktree", wt3))
+        self.assertIn("until T001 (RUNNING) merges", self.cli("worker-done", "T002", "--agent", "a2", "--worktree", wt2))
+        self.cli("worker-done", "T001", "--agent", "a1", "--worktree", wt1)
+        self.assertIn("wait  T003: merges after T002", self.cli("next"))
+        for tid in ("T001", "T002", "T003"):
+            self.assertIn(f"DONE {tid}", self.cli("integrate", tid))
+        self.assertEqual((self.read(self.root, "lib1.txt"), self.read(self.root, "lib2.txt")), ("real1\n", "real2\n"))
+        files = git(self.root, "show", "--name-only", "--format=", "HEAD").split()
+        self.assertIn("use.txt", files)
+        self.assertFalse({"lib1.txt", "lib2.txt"} & set(files))
+        self.assertIn("refs/dispatcher/stubs/C1-v1", git(self.root, "for-each-ref", "refs/dispatcher"))
+        self.cli("cleanup")
+        self.assertEqual(git(self.root, "for-each-ref", "refs/dispatcher"), "")
+
+    def test_callers_of_a_merged_implementer_start_from_the_target(self):
+        self.stub_pair()
+        self.cli("start", "T001")
+        wt1 = self.fake_worker("T001", {"lib.txt": "real\n"})  # skipped the stubs step
+        self.assertIn("WARNING: T001 finished without a stub commit for C1",
+                      self.cli("worker-done", "T001", "--agent", "a1", "--worktree", wt1))
+        self.cli("integrate", "T001")
+        self.assertIn("START T002", self.cli("next"))
+        self.cli("start", "T002")
+        t2 = self.board()["tasks"]["T002"]
+        self.assertEqual((t2["base_commit"], t2.get("stub_base")), (git(self.root, "rev-parse", "main"), None))
+
+    def test_stub_move_is_recorded_only_once_the_caller_moved(self):
+        self.stub_pair()
+        self.cli("start", "T001")
+        wt1 = self.fake_worker("T001", {"lib.txt": "stub\n"})
+        old = git(wt1, "rev-parse", "HEAD")
+        self.cli("stubs-done", "T001", "--commit", old, "--agent", "a1", "--worktree", wt1)
+        self.cli("start", "T002")
+        wt2 = self.fake_worker("T002", {"use.txt": "u\n"})
+        new = self.commit_in(wt1, {"lib.txt": "stub v2\n"}, "chore(core): stubs for C1 v2")
+        self.cli("stubs-done", "T001", "--commit", new, "--agent", "a1", "--worktree", wt1)
+        t2 = self.board()["tasks"]["T002"]
+        self.assertEqual((t2["stub_base"], t2["stub_target"]), (old, new))
+        out = self.cli("worker-done", "T002", "--agent", "a2", "--worktree", wt2)
+        self.assertIn(f"not on the new stub commit {new[:10]} yet", out)
+        self.assertIn("RESUME-WORKER a2 T002", out)
+        git(wt2, "rebase", "-q", "--onto", new, old)
+        out = self.cli("worker-done", "T002", "--agent", "a2", "--worktree", wt2)
+        self.assertIn(f"kept on stub commit {new[:10]}", out)
+        t2 = self.board()["tasks"]["T002"]
+        self.assertEqual((t2["stub_base"], t2.get("stub_target")), (new, None))
+
+    def test_queued_caller_waits_for_stubs_of_the_new_version(self):
+        self.stub_pair()
+        self.cli("start", "T001")
+        wt1 = self.fake_worker("T001", {"lib.txt": "stub\n"})
+        self.cli("stubs-done", "T001", "--commit", git(wt1, "rev-parse", "HEAD"), "--agent", "a1", "--worktree", wt1)
+        f2 = os.path.join(self.tmp, "c2.md")
+        write(f2, CONTRACT.replace("x + 1", "x + 2"))
+        self.assertIn("report `STATUS: STUBS`", self.cli("contract", "set", "C1", f2))
+        self.assertIn("wait  T002: waiting for C1 v2 stubs from T001", self.cli("next"))
+
+    def test_refusals_before_dispatch(self):
+        for name in ("a", "b", "c"):
+            self.cli("new", name)
+        f = os.path.join(self.tmp, "c.md")
+        write(f, CONTRACT)
+        self.cli("contract", "add", f, "--implementer", "T001", "--callers", "T003", "--stubs")
+        self.assertIn("two unrelated stub commits",
+                      self.cli("contract", "add", f, "--implementer", "T002", "--callers", "T003", "--stubs", code=1))
+        self.cli("start", "T002")
+        self.cli("new", "d")
+        self.assertIn("T002 already started",
+                      self.cli("contract", "add", f, "--implementer", "T002", "--callers", "T004", "--stubs", code=1))
+
+    def test_stubs_older_than_a_depends_merge_wait_for_the_implementer(self):
+        self.cli("new", "impl", "--no-qc")
+        self.cli("dispatch", "other", "--no-qc")
+        self.cli("new", "caller", "--no-qc", "--depends", "T002")
+        f = os.path.join(self.tmp, "c.md")
+        write(f, CONTRACT)
+        self.cli("contract", "add", f, "--implementer", "T001", "--callers", "T003", "--stubs")
+        self.cli("start", "T001")
+        wt1 = self.fake_worker("T001", {"lib.txt": "stub\n"})
+        self.cli("stubs-done", "T001", "--commit", git(wt1, "rev-parse", "HEAD"), "--agent", "a1", "--worktree", wt1)
+        self.cli("worker-done", "T002", "--agent", "a2", "--worktree", self.fake_worker("T002", {"o.txt": "o\n"}))
+        self.cli("integrate", "T002")
+        self.assertIn("wait  T003: C1 stubs predate T002's merge", self.cli("next"))
+
+    def test_every_path_keeps_stubs_until_the_implementer_merges(self):
+        self.stub_pair()
+        self.cli("start", "T001")
+        wt1 = self.fake_worker("T001", {"lib.txt": "stub\n"})
+        stub = git(wt1, "rev-parse", "HEAD")
+        self.cli("stubs-done", "T001", "--commit", stub, "--agent", "a1", "--worktree", wt1)
+        self.cli("start", "T002")
+        wt2 = self.fake_worker("T002", {"lib.txt": "caller edited the stub\n"})
+        write(os.path.join(wt2, "loose.txt"), "not committed\n")
+        self.assertIn("uncommitted change", self.cli("worker-done", "T002", "--agent", "a2", "--worktree", wt2))
+        os.remove(os.path.join(wt2, "loose.txt"))
+        self.cli("worker-done", "T002", "--agent", "a2", "--worktree", wt2)
+        self.assertIn(f"kept on stub commit {stub[:10]}", self.cli("rebase", "T002"))
+        self.assertTrue(os.path.exists(os.path.join(wt2, "lib.txt")))
+        self.commit_in(wt1, {"lib.txt": "real\n"}, "feat(core): real")
+        self.cli("worker-done", "T001", "--agent", "a1", "--worktree", wt1)
+        self.cli("integrate", "T001")
+        out = self.cli("integrate", "T002", code=None)  # T002 edited T001's file: conflict
+        self.assertIn(f"git rebase --onto main {stub[:10]}", out)
+
+    def test_recovery_before_stubs_done(self):
+        self.stub_pair()
+        self.cli("start", "T001")
+        self.cli("pause", "--reason", "quota", "--interrupt", "T001")
+        self.assertIn("RESUME T001", self.cli("unpause"))
+        self.assertIn("wait  T002: waiting for C1 v1 stubs from T001", self.cli("next"))
+        self.assertIn("SPAWN worker T001", self.cli("respawn", "T001"))
+        self.assertIn("Stubs first", self.cli("brief", "T001"))
+
+    def test_recovery_after_stubs_done(self):
+        self.stub_pair()
+        self.cli("start", "T001")
+        wt1 = self.fake_worker("T001", {"lib.txt": "stub\n"})
+        stub = git(wt1, "rev-parse", "HEAD")
+        self.cli("stubs-done", "T001", "--commit", stub, "--agent", "a1", "--worktree", wt1)
+        self.cli("start", "T002")
+        wt2 = self.fake_worker("T002", {"use.txt": "u\n"})
+        self.cli("pause", "--reason", "quota", "--interrupt", "T001,T002")
+        self.cli("unpause")
+        self.cli("respawn", "T001")
+        self.cli("respawn", "T002")
+        self.assertIn(f"stub commit is {stub[:10]}", self.cli("brief", "T001"))
+        b2 = self.cli("brief", "T002")
+        self.assertIn("## Stub base", b2)
+        self.assertIn("git checkout dispatch/T002", b2)
+        wt1 = self.worktree("T001", resume=True)  # the respawned worker
+        self.commit_in(wt1, {"lib.txt": "real\n"}, "feat(core): real")
+        self.assertIn("until T001 (RUNNING) merges", self.cli("worker-done", "T002", "--agent", "b2", "--worktree", wt2))
+        self.cli("worker-done", "T001", "--agent", "b1", "--worktree", wt1)
+        self.assertIn("DONE T001", self.cli("integrate", "T001"))
+        self.assertIn("DONE T002", self.cli("integrate", "T002"))
+        self.assertEqual(self.read(self.root, "lib.txt"), "real\n")
+
+
+class StubsTestFirst(StubHelpers):
+    CONFIG = {"tdd": {"test_paths": ["tests/**"]}}
+
+    def test_stubs_then_failing_tests_then_change(self):
+        self.cli("new", "impl", "--no-qc", "--tdd")
+        self.cli("new", "caller", "--no-qc")
+        f = os.path.join(self.tmp, "c.md")
+        write(f, CONTRACT)
+        self.cli("contract", "add", f, "--implementer", "T001", "--callers", "T002", "--stubs")
+        brief = self.cli("brief", "T001")
+        self.assertIn("failing-tests commit comes right after the stub commit", brief)
+        self.assertIn("first commit on the branch after your stub commit", brief)
+        self.cli("start", "T001")
+        wt = self.worktree("T001")
+        stub = self.commit_in(wt, {"lib.txt": "stub\n"}, "chore(core): stubs for C1")
+        self.cli("stubs-done", "T001", "--commit", stub, "--agent", "a1", "--worktree", wt)
+        self.commit_in(wt, {"tests/t.txt": "test\n"}, "test(core): f")
+        self.commit_in(wt, {"lib.txt": "real\n"}, "feat(core): f")
+        self.cli("worker-done", "T001", "--agent", "a1", "--worktree", wt)
+        self.assertIn("DONE T001", self.cli("integrate", "T001"))
 
 
 class Cleanup(Base):
