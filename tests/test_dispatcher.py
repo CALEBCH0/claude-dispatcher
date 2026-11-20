@@ -608,6 +608,17 @@ class Approval(Base):
         self.assertEqual((t["status"], t["approved"]), ("RUNNING", False))
 
 
+class TddConfig(Base):
+    def test_false_turns_test_first_off_and_other_values_are_refused(self):
+        self.set_config(tdd=False)
+        self.cli("status")  # used to crash every command
+        self.assertNotIn("tdd=yes", self.cli("new", "x", "--type", "fix"))
+        self.set_config(tdd="yes")
+        self.assertIn("tdd must be an object", self.cli("status", code=1))
+        self.set_local(tdd=False)  # the local file wins: off on this machine
+        self.cli("status")
+
+
 class TestFirst(Base):
     CONFIG = {"tdd": {"test_paths": ["tests/**"]}}
 
@@ -658,6 +669,18 @@ class TestFirst(Base):
         wt = self.worker("T002", {"tests/u.txt": "f.txt\n"}, {"g.txt": "g\n"})
         self.assertIn("already pass without the change", self.cli("integrate", "T002", code=1))
         self.assertEqual(git(wt, "rev-parse", "--abbrev-ref", "HEAD"), "dispatch/T002")
+
+    def test_files_left_by_the_test_run_dont_strand_the_task(self):
+        # The test command writes result.txt and fails; the change commit adds result.txt. Switching
+        # back from the tests commit used to fail on the leftover file and leave T001 INTEGRATING.
+        write(os.path.join(self.root, "leave.py"), "open('result.txt', 'w').write('x')\nraise SystemExit(1)\n")
+        git(self.root, "add", "leave.py")
+        git(self.root, "commit", "-qm", "leave")
+        self.set_config(commands={"test_files": {"cwd": ".", "run": f'"{sys.executable}" leave.py {{files}}'}})
+        self.cli("dispatch", "fix it", "--type", "fix", "--no-qc")
+        self.worker("T001", {"tests/t.txt": "x\n"}, {"result.txt": "real\n"})
+        self.assertIn("DONE T001", self.cli("integrate", "T001"))
+        self.assertEqual(git(self.root, "show", "main:result.txt"), "real")
 
     def test_without_test_command_only_the_shape_is_checked(self):
         self.set_config(commands={})

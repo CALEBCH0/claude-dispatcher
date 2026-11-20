@@ -306,6 +306,20 @@ class Submit(Project):
     def test_refusals(self):
         self.assertIn("no changes", self.cli("submit", "x", "--title", "t", "--files", "f.txt", code=1))
 
+    def test_folders_become_their_changed_files(self):
+        write(os.path.join(self.root, "lib", "x.txt"), "x\n")
+        git(self.root, "add", "lib")
+        git(self.root, "commit", "-qm", "lib")
+        write(os.path.join(self.root, "lib", "x.txt"), "x2\n")         # tracked folder: a change...
+        write(os.path.join(self.root, "lib", "y.txt"), "new\n")        # ...and a new file in it
+        write(os.path.join(self.root, "pkg", "sub", "b.txt"), "b\n")   # a folder git doesn't track yet
+        out = self.cli("submit", "add things", "--title", "add things", "--type", "feature", "--files", "lib", "pkg")
+        self.assertIn("SUBMITTED T001: 3 file(s)", out)
+        self.assertEqual(git(self.root, "status", "--porcelain", "--untracked-files=all"), "")
+        self.assertEqual(git(self.root, "show", "dispatch/T001:lib/x.txt"), "x2")
+        self.assertEqual(git(self.root, "show", "dispatch/T001:lib/y.txt"), "new")
+        self.assertEqual(git(self.root, "show", "dispatch/T001:pkg/sub/b.txt"), "b")
+
 
 def commit(cwd, msg):
     return subprocess.run(["git", "commit", "-q", "-m", msg], cwd=cwd, env=td.ENV, capture_output=True,
