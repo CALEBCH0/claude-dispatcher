@@ -556,7 +556,7 @@ class After(Base):
         self.assertIn("cycle", self.cli("set", "T001", "after=T002", code=1))
         self.assertIn("cycle", self.cli("set", "T001", "depends=T002", code=1))
         self.cli("set", "T001", "status=CANCELLED")
-        self.assertIn("ASK-USER T002: runs --after T001, which was cancelled", self.cli("next"))
+        self.assertIn("ASK-USER T002: merges after T001, which was cancelled", self.cli("next"))
         self.cli("set", "T002", "after=")
         self.assertIn("START T002", self.cli("next"))
 
@@ -648,8 +648,9 @@ class Contracts(Base):
         self.cli("new", "caller", "--no-qc")
         out = self.cli("contract", "add", self.contract_file(), "--implementer", "T001", "--callers", "T002")
         self.assertIn("OK C1 v1: T001 implements, T002 call", out)
-        self.assertIn("T002 now merges after T001", out)
-        self.assertEqual(self.board()["tasks"]["T002"]["after"], ["T001"])
+        self.assertIn("T002 now merges after T001 (it calls the contract)", out)
+        self.assertEqual(self.board()["tasks"]["T002"]["after"], [])  # the contract itself keeps the order
+        self.assertIn("after=T001", self.cli("status"))
         self.cli("start", "T001")
         self.cli("start", "T002")
         b1, b2 = self.cli("brief", "T001"), self.cli("brief", "T002")
@@ -664,6 +665,8 @@ class Contracts(Base):
         self.assertIn("MESSAGE-WORKER T001: contract C1 changed to v2", out)  # running, agent not known yet
         self.assertIn("RESUME-WORKER a2 T002: contract C1 changed to v2", out)  # was READY: back to its worker
         self.assertEqual(self.board()["tasks"]["T002"]["status"], "RUNNING")
+        with open(os.path.join(self.root, ".claude", "runtime", "briefs", "T002.md"), encoding="utf-8") as f:
+            self.assertIn("C1 v2", f.read())  # rewritten before the worker was told to re-read it
         self.assertIn("C1 v2", self.cli("brief", "T001"))
         self.assertIn("x + 2", self.cli("contract", "show", "C1"))
         self.assertEqual(self.board()["contracts"]["C1"]["history"][0]["version"], 1)
@@ -678,6 +681,65 @@ class Contracts(Base):
                                                "T001", code=1))
         self.assertIn("implements no --stubs", self.cli("stubs-done", "T001", "--commit", "HEAD", "--agent", "a",
                                                         code=1))
+
+
+class ContractOrder(Contracts):
+    def pair(self, *caller_args):
+        self.cli("new", "impl", "--no-qc")
+        self.cli("new", "caller", "--no-qc", *caller_args)
+        self.cli("contract", "add", self.contract_file(), "--implementer", "T001", "--callers", "T002")
+
+    def test_editing_after_cannot_drop_the_order_a_contract_needs(self):
+        self.pair()
+        self.cli("start", "T001")
+        self.cli("start", "T002")
+        self.cli("worker-done", "T002", "--agent", "a2", "--worktree", self.fake_worker("T002", {"c.txt": "c\n"}))
+        self.cli("set", "T002", "after=")
+        self.assertIn("wait  T002: merges after T001 (RUNNING)", self.cli("next"))
+        self.assertIn("WAIT T002: merges after T001", self.cli("integrate", "T002", code=2))
+
+    def test_cancelled_implementer_is_dropped_by_detach_only(self):
+        self.cli("new", "other")
+        self.cli("new", "impl")
+        self.cli("new", "caller", "--after", "T001")
+        self.cli("contract", "add", self.contract_file(), "--implementer", "T002", "--callers", "T003")
+        self.cli("set", "T002", "status=CANCELLED")
+        out = self.cli("next")
+        self.assertIn("ASK-USER T003: merges after T002, which was cancelled; drop that link "
+                      "(`dispatcher contract detach C1 T003`)", out)
+        self.assertNotIn("after=", out.split("ASK-USER T003")[1].splitlines()[0])  # T001 link untouched
+        self.assertIn("OK T003 no longer calls C1; it still merges after T001", self.cli("contract", "detach", "C1", "T003"))
+        self.assertNotIn("ASK-USER T003", self.cli("next"))
+        self.assertNotIn("Contract you code against", self.cli("brief", "T003"))
+
+    def test_cancel_prompt_keeps_the_other_links(self):
+        self.cli("new", "a")
+        self.cli("new", "b")
+        self.cli("new", "c", "--after", "T001,T002")
+        self.cli("set", "T001", "status=CANCELLED")
+        self.assertIn("`dispatcher set T003 after=T002`", self.cli("next"))
+
+    def test_verdict_from_an_older_review_round_is_refused(self):
+        self.cli("new", "impl", "--no-qc")
+        self.cli("new", "caller")  # reviewed
+        self.cli("contract", "add", self.contract_file(), "--implementer", "T001", "--callers", "T002")
+        self.cli("start", "T001")
+        self.cli("start", "T002")
+        wt = self.fake_worker("T002", {"c.txt": "c\n"})
+        self.assertIn("round 1", self.cli("worker-done", "T002", "--agent", "a2", "--worktree", wt))
+        self.cli("contract", "set", "C1", self.contract_file(CONTRACT.replace("x + 1", "x + 2"), "c2.md"))
+        self.assertIn("round 2", self.cli("worker-done", "T002", "--agent", "a2", "--worktree", wt))
+        self.assertIn("from review round 1", self.cli("review", "T002", "pass", "--round", "1", code=1))
+        self.assertIn("T002 READY", self.cli("review", "T002", "pass", "--round", "2"))
+
+    def test_set_refused_while_integrating_or_file_missing(self):
+        self.pair()
+        self.cli("set", "T002", "status=INTEGRATING")
+        f2 = self.contract_file(CONTRACT.replace("x + 1", "x + 2"), "c2.md")
+        self.assertIn("T002 is integrating with C1 v1", self.cli("contract", "set", "C1", f2, code=1))
+        self.cli("set", "T002", "status=QUEUED")
+        self.assertIn("cannot read", self.cli("contract", "set", "C1", os.path.join(self.tmp, "nope.md"), code=1))
+        self.assertEqual(self.board()["contracts"]["C1"]["version"], 1)
 
 
 class Stubs(Base):
