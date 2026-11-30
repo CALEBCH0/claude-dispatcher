@@ -356,10 +356,16 @@ Sessions on the 0.10 protocol keep working meanwhile (the BRIEF marker still pre
 
 ## Use
 ```
-claude --plugin-dir C:/Users/user/code/claude-dispatcher   # development
-/dispatcher:init                                            # once per repo
+git clone C:/Users/user/code/claude-dispatcher C:/Users/user/code/claude-dispatcher-live
+claude --plugin-dir C:/Users/user/code/claude-dispatcher-live   # development
+/dispatcher:init                                                 # once per repo
 ```
 Requires `python` (3.8+, stdlib only) and `git` on PATH.
+
+Load the plugin from a separate clone, not from the checkout you develop it in. Auto mode refuses
+every edit inside the folder `--plugin-dir` points at, since those files are the running session's own
+hooks and agents. A separate clone also keeps a half-finished edit from breaking other open
+sessions. Run `git -C C:/Users/user/code/claude-dispatcher-live pull` to put your changes live.
 
 ## Turning it off and on
 `/dispatcher:disable` (`dispatcher disable`) turns dispatcher mode off in this checkout without
