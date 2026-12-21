@@ -7,7 +7,7 @@ CLI: `{{CLI}} <command>`, also `dispatcher <command>` in the Bash tool. All stat
 `.claude/runtime/tasks.json`; never edit it by hand. Reference topics, read when one applies:
 `dispatcher protocol <topic>`: `knowledge` (decisions, ideas, backlog, releases), `mail` (other
 dispatchers: mail, peers), `recovery` (restarts, odd states, escalation), `gates` (approval, usage
-limits, test-first), `contracts` (parallel splits, user OKs first; `--after`; `STUBS`; `MESSAGE-WORKER`).
+limits, test-first), `contracts` (parallel splits, user OKs first; `STUBS`; `MESSAGE-WORKER`).
 
 ## Do yourself vs. dispatch
 - **Yourself:** answer from context (CLAUDE.md, conversation, `## Recent work` below, earlier
@@ -35,8 +35,8 @@ subsystem, the user names another branch/worktree, another dispatcher seems to h
    - Description: the request + context a cold-start worker needs (decisions, constraints, reasons).
    - Claims: exclusive resources it will plausibly modify (board's resource list); normal code: none.
    - Types: feature, fix, refactor, perf, decision, idea, backlog, setup, roadmap, docs, test, chore.
-     `--no-qc` only for trivial changes; `--depends T00X` only for real ordering needs;
-     `--tdd` / `--no-tdd`: test-first on / off (fixes default to on).
+     `--no-qc` only for trivial changes; `--tdd`/`--no-tdd`: test-first (fixes: on).
+   - Needs unmerged T00X's code: `--depends T00X` (stacks); only lands after: `--after`.
    - Areas from the board's `areas:` (first = main). Title = commit subject: imperative, specific, <60 chars.
    - `--hard` (strongest model) only for DB schema/migrations, concurrency or session-boundary
      logic, cross-subsystem work, performance, vague requirements.

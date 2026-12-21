@@ -36,6 +36,9 @@ STATUSES = [
 # is merged (DONE) so a queued task always starts from the post-merge state.
 HOLDING = {"RUNNING", "BLOCKED", "REVIEW", "READY", "INTEGRATING", "NEEDS_FIX", "INTERRUPTED"}
 TERMINAL = {"DONE", "CANCELLED"}
+# A dependency in these has finished its work (rebased, all commits on its branch) but isn't merged
+# yet: a task that depends on it can start on top of its branch (stack_on).
+STACKABLE = {"REVIEW", "READY"}
 
 
 # --------------------------------------------------------------------------- paths / git
@@ -287,6 +290,9 @@ def load_config(root):
         raise SystemExit(f"error: merge_style must be squash or commits, got {cfg['merge_style']!r}")
     cfg.setdefault("compact_after", 10)      # merged tasks before an idle board suggests /compact; 0 = never
     cfg.setdefault("integration", "auto")    # confirm: READY tasks wait for `dispatcher approve`
+    # A `--depends` task starts on its dependency's branch once that worker is done, instead of
+    # waiting for the merge (stack_on). false: it waits for the merge.
+    cfg.setdefault("stacking", True)
     if cfg["integration"] not in ("auto", "confirm"):
         raise SystemExit(f"error: integration must be auto or confirm, got {cfg['integration']!r}")
     if cfg.get("tdd") is False:              # test-first; absent/null/false = off
@@ -543,13 +549,52 @@ def stub_chain(st, tid, seen=None):
     return seen
 
 
-def actual_stub_base(cwd, t, ref):
-    """The stub commit the task's branch really sits on: the one it was asked to move to if it has
-    moved, else the one it started from. None once the stubs were rebased away."""
-    for cand in (t.get("stub_target"), t.get("stub_base")):
+def foreign_base(cwd, t, ref):
+    """The other task's commit the branch really sits on: a stub commit, or the tip of the
+    dependency's branch it was stacked on; for either, the one it was asked to move to if it has
+    moved, else the one it started from. The task's own commits are the ones after it. None once
+    rebased away."""
+    for cand in (t.get("stub_target"), t.get("stub_base"), t.get("stack_target"), t.get("stack_base")):
         if cand and is_ancestor(cwd, cand, ref):
             return cand
     return None
+
+
+def foreign_what(t, sha):
+    """How messages name the commit `foreign_base` returned."""
+    if sha and sha in (t.get("stack_base"), t.get("stack_target")):
+        return f"{t.get('stack_on')}'s branch at {sha[:10]}"
+    return f"stub commit {sha[:10]}"
+
+
+def stack_on(st, cfg, task):
+    """(the unmerged `--depends` task that `task` can start on top of, or None; why it can't start
+    yet). Once a dependency's worker is done (REVIEW or READY), its whole change is on its branch.
+    The task then starts from that branch's tip instead of waiting for the merge, and merges after
+    it. Only one dependency can be built on: the others must have merged. Off with
+    `"stacking": false`, and for callers of stub contracts (a branch sits on one foreign commit)."""
+    deps = task.get("depends_on") or []
+    open_ = [x for x in deps if (st.tasks.get(x) or {}).get("status") != "DONE"]
+    if not open_:
+        return None, []
+    can = cfg["stacking"] and len(open_) == 1 and not live_stub_contracts(st, task["id"])
+    d = st.tasks.get(open_[0]) or {}
+    if can and d.get("status") in STACKABLE and branch_exists(st.root, d["branch"]):
+        # Its branch must contain the other dependencies' merges: one made before them would hide
+        # that work from this task. It then waits for the merge and starts from the target.
+        merged_at = {x: (st.tasks.get(x) or {}).get("merged_commit") for x in deps if x != d["id"]}
+        stale = [x for x, mc in merged_at.items() if mc and not is_ancestor(st.root, mc, d["branch"])]
+        if not stale:
+            return open_[0], []
+        return None, [f"depends on {d['id']} ({d['status']}; its branch predates {', '.join(stale)}'s merge, "
+                      "so this starts once it merges)"]
+    why = []
+    for x in open_:
+        s = (st.tasks.get(x) or {}).get("status", "missing")
+        later = "; starts on its branch once its worker is done" if can and s in (
+            "QUEUED", "RUNNING", "BLOCKED", "NEEDS_FIX", "INTERRUPTED") else ""
+        why.append(f"depends on {x} ({s}{later})")
+    return None, why
 
 
 def merge_after(st, tid):
@@ -615,11 +660,7 @@ def deadlock_line(st, cfg, task, res, how):
 def blockers(st, cfg, task, force_locks=False):
     """Reasons the task cannot start right now (empty list = can start). `force_locks`: the user
     agreed to break a lock deadlock; lock rules are skipped."""
-    why = []
-    for dep in task.get("depends_on", []):
-        d = st.tasks.get(dep)
-        if not d or d["status"] != "DONE":
-            why.append(f"depends on {dep} ({d['status'] if d else 'missing'})")
+    why = list(stack_on(st, cfg, task)[1])
     why += stub_waits(st, task)
     for res in [] if force_locks else task["claims"]:
         c = lock_conflict(st, cfg, task, res)
@@ -632,9 +673,11 @@ def blockers(st, cfg, task, force_locks=False):
 
 
 def after_pending(st, task):
-    """`--after` tasks not merged yet: this task may start, but it merges only after them."""
-    out = []
-    for x in merge_after(st, task["id"]):
+    """Tasks it merges after that aren't merged yet: `--after` links, contract implementers, and a
+    `--depends` task it was stacked on (other dependencies merged before it started)."""
+    out, links = [], merge_after(st, task["id"])
+    links += [x for x in task.get("depends_on") or [] if x not in links]
+    for x in links:
         d = st.tasks.get(x)
         if not d or d["status"] != "DONE":
             out.append(f"{x} ({d['status'] if d else 'missing'})")
@@ -658,11 +701,12 @@ def is_ancestor(cwd, a, b):
 
 def range_base(root, t, ref=None):
     """Where the task's own commits start: normally the target; for a task started from another
-    task's stub commit, that commit (until the integrator rebases the stubs away)."""
+    task's stub commit or stacked on its branch, that commit (until the integrator rebases it away)."""
     ref = ref or t["branch"]
-    if t.get("stub_base") and not branch_exists(root, ref):  # no branch yet: it starts there
-        return t["stub_base"]
-    return actual_stub_base(root, t, ref) or t["target"]
+    start = t.get("stub_base") or t.get("stack_base")
+    if start and not branch_exists(root, ref):  # no branch yet: it starts there
+        return start
+    return foreign_base(root, t, ref) or t["target"]
 
 
 def resolve_target(root, cfg):
@@ -859,10 +903,20 @@ def cmd_start(a, root):
             sb = stub_start(root, st, t)
             if sb:
                 t["base_commit"] = t["stub_base"] = sb
+            parent = stack_on(st, cfg, t)[0]
+            if parent:
+                tip = git(["rev-parse", st.tasks[parent]["branch"]], root).stdout.strip()
+                t["base_commit"] = t["stack_base"] = tip
+                t["stack_on"] = parent
+                note(t, f"stacked on {parent}'s branch at {tip[:10]}")
         set_status(t, "RUNNING")
         branch = current_branch(root)
         print(f"OK {t['id']} RUNNING checkout={root} branch={branch} target={t['target']} "
               f"base={t['base_commit'][:10]}")
+        p = (st.tasks.get(t.get("stack_on")) or {}) if t.get("stack_base") else {}
+        if p and p["status"] not in TERMINAL:
+            print(f"note: stacked on {p['id']} ({p['status']}, not merged yet): starts from its branch, "
+                  "merges after it")
         if t["target"] != branch:
             print(f"WARNING: target {t['target']} is not this checkout's branch {branch}; "
                   "confirm with the user that the task belongs there.")
@@ -957,7 +1011,8 @@ def render_brief(root, cfg, t, st=None):
 
 
 def contract_sections(root, st, t):
-    """Brief sections for the contracts this task implements or calls, and its stub base."""
+    """Brief sections for the contracts this task implements or calls, and the other task's commit
+    its branch starts from (a stub commit, or the branch it is stacked on)."""
     L = []
     for c in contracts_of(st, t["id"], "implementer"):
         L += ["", f"## Contract you implement: {c['id']} v{c['version']}",
@@ -995,7 +1050,20 @@ def contract_sections(root, st, t):
               "- If the contract can't work for your side, stop and report `STATUS: BLOCKED`, "
               "`NEEDS: contract`, with the change you need in NOTES."]
         L += ["", c["text"].strip()]
-    if t.get("stub_base") and t.get("branch") and range_base(root, t) != t["target"]:
+    sb = range_base(root, t) if t.get("branch") else t["target"]
+    if t.get("stack_base") and sb in (t["stack_base"], t.get("stack_target")):
+        p = t.get("stack_on")
+        L += ["", f"## Stacked on {p}",
+              f"Your branch starts from {sb[:10]}, the tip of {p}'s branch: {p}'s finished work, not merged into "
+              f"`{t['target']}` yet. Build on it.",
+              f"- {p}'s commits are not yours. Never rewrite, drop or revert them (no rebase, amend or reset "
+              f"below {sb[:10]}). Editing its code in your own commits is fine when your task needs it.",
+              f"- Never rebase onto `{t['target']}` yourself unless a fix request gives you the exact "
+              f"`git rebase --onto` command: once {p} merges, the integrator moves only your own commits "
+              f"onto `{t['target']}`.",
+              f"- {p} may still change in review. You see those changes only after it merges, when your "
+              "commits are moved onto them."]
+    elif t.get("stub_base") and t.get("branch") and sb != t["target"]:
         L += ["", "## Stub base",
               f"Your branch starts from {t['stub_base'][:10]}, a stub commit made by another task. Never edit, "
               f"rewrite or revert the files it added, and never rebase onto `{t['target']}` yourself unless a "
@@ -1560,7 +1628,7 @@ def cmd_stubs_done(a, root):
                 u = st.tasks.get(x)
                 if not u or u["status"] in TERMINAL or not (u.get("stub_base") or u.get("stub_target")):
                     continue
-                cur = actual_stub_base(root, u, u["branch"]) if branch_exists(root, u["branch"]) else None
+                cur = foreign_base(root, u, u["branch"]) if branch_exists(root, u["branch"]) else None
                 cur = cur or u.get("stub_target") or u["stub_base"]
                 own = {old} | {h["commit"] for h in c["stub_history"]}
                 if cur == sha or cur not in own:
@@ -1628,8 +1696,9 @@ def cmd_rebase(a, root):
 
 
 def rebase_task(root, t, hold=None):
-    """Rebase a finished branch onto the target. `hold`: the unmerged implementers a stub-based
-    branch waits for; then only the clean-worktree and branch checks run, and the stubs stay."""
+    """Rebase a finished branch onto the target. `hold`: the unmerged tasks a branch sitting on
+    another task's commit (stub commit or stacked) waits for; then only the clean-worktree and
+    branch checks run, and that commit stays under the task's own."""
     wt = t.get("worktree")
     if not wt or not os.path.isdir(wt):
         return False, "worktree missing"
@@ -1639,30 +1708,34 @@ def rebase_task(root, t, hold=None):
     cur = git(["rev-parse", "--abbrev-ref", "HEAD"], wt).stdout.strip()
     if cur != t["branch"]:
         return False, f"worktree is on {cur}, expected {t['branch']}"
-    sb = actual_stub_base(wt, t, "HEAD")
+    sb = foreign_base(wt, t, "HEAD")
     if sb and hold:
-        return True, f"kept on stub commit {sb[:10]} until {hold} merges"
-    # Started from another task's stub commit: replay only this task's own commits; the target now
-    # has the real code, so the stubs must not be applied on top of it.
+        return True, f"kept on {foreign_what(t, sb)} until {hold} merges"
+    # Started from another task's stub commit or stacked on its branch: replay only this task's own
+    # commits. The target now has that task's merged code (or the user dropped the link), so its
+    # commits must not be applied on top of it again.
     r = git(["rebase", "--onto", t["target"], sb] if sb else ["rebase", t["target"]], wt, check=False)
     if r.returncode != 0:
         files = git(["diff", "--name-only", "--diff-filter=U"], wt, check=False).stdout.split()
         git(["rebase", "--abort"], wt, check=False)
         msg = f"rebase onto {t['target']} conflicts in: {', '.join(files) or '(see git)'}"
         if sb:
-            msg += (f". Your branch sits on stub commit {sb[:10]}: resolve with `git rebase --onto {t['target']} "
-                    f"{sb}` in your worktree, never a plain `git rebase {t['target']}` (it would replay the stubs "
-                    "over the real code)")
+            msg += (f". Your branch sits on {foreign_what(t, sb)}: resolve with `git rebase --onto {t['target']} "
+                    f"{sb}` in your worktree, never a plain `git rebase {t['target']}` (it would replay that "
+                    "task's commits over its merged code)")
         return False, msg
-    if t.get("stub_base") or t.get("stub_target"):
-        t["stub_base"] = None
+    what = foreign_what(t, sb) if sb else None
+    if t.get("stub_base") or t.get("stub_target") or t.get("stack_base") or t.get("stack_target"):
+        t["stub_base"] = t["stack_base"] = None
         t.pop("stub_target", None)
-    return True, f"rebased onto {t['target']}" + (f" (dropped stub commit {sb[:10]})" if sb else "")
+        t.pop("stack_target", None)
+    return True, f"rebased onto {t['target']}" + (f" (dropped {what})" if what else "")
 
 
 def stub_hold(st, t):
-    """The unmerged tasks a stub-based branch must keep its stubs for (None: nothing to hold)."""
-    if not (t.get("stub_base") or t.get("stub_target")):
+    """The unmerged tasks a branch sitting on another task's commit (stub commit or stacked) must
+    keep it for (None: nothing to hold)."""
+    if not (t.get("stub_base") or t.get("stub_target") or t.get("stack_base") or t.get("stack_target")):
         return None
     return ", ".join(after_pending(st, t)) or None
 
@@ -1706,16 +1779,23 @@ def cmd_worker_done(a, root):
         if a.orig_branch:
             t["orig_branch"] = a.orig_branch
         note(t, f"worker {a.agent} done")
-        moved, counts = t.get("stub_target"), True
+        kind = "stub" if t.get("stub_target") else "stack"
+        moved, counts = t.get(f"{kind}_target"), True
         if moved and not is_ancestor(t["worktree"], moved, "HEAD"):
-            counts = False  # the orchestrator moved the stubs; the worker did nothing wrong
-            ok, msg = False, (f"your branch is not on the new stub commit {moved[:10]} yet: run `git rebase --onto "
-                              f"{moved} {t['stub_base']}` in your worktree, make your code match the contract, "
-                              "commit, and report DONE again")
+            counts = False  # the orchestrator moved the base; the worker did nothing wrong
+            if kind == "stub":
+                msg = (f"your branch is not on the new stub commit {moved[:10]} yet: run `git rebase --onto "
+                       f"{moved} {t['stub_base']}` in your worktree, make your code match the contract, "
+                       "commit, and report DONE again")
+            else:
+                msg = (f"your branch is not on {t['stack_on']}'s new tip {moved[:10]} yet: run `git rebase --onto "
+                       f"{moved} {t['stack_base']}` in your worktree, check your code against {t['stack_on']}'s "
+                       "changes, commit, and report DONE again")
+            ok = False
         else:
             if moved:
-                t["stub_base"] = moved
-                t.pop("stub_target", None)
+                t[f"{kind}_base"] = moved
+                t.pop(f"{kind}_target", None)
             ok, msg = rebase_task(root, t, hold=stub_hold(st, t))
         for c in contracts_of(st, t["id"], "implementer"):
             if c.get("stubs") and not c.get("stub_commit"):
@@ -1736,8 +1816,66 @@ def cmd_worker_done(a, root):
         else:
             set_status(t, "READY")
             out = [f"OK {t['id']}: {msg}", f"{t['id']} READY"]
+        if ok:
+            out += move_stacked(root, cfg, st, t)
     print("\n".join(out))
     print_next(root, t["id"], out)
+
+
+def move_stacked(root, cfg, st, parent):
+    """`parent` finished another round (review fixes, a reject, a contract change), so its branch
+    has a new tip. Tasks stacked on an older tip move onto it, so they build on the fixed code
+    instead of meeting it only at merge. A live worker is told to rebase. A finished branch (REVIEW
+    or READY, clean worktree) is rebased here, its review restarts, and its own stacked tasks move
+    in turn; a conflict sends it back to its worker. A task waiting for a worker gets the command in
+    its brief. Returns the lines to print."""
+    tip = git(["rev-parse", parent["branch"]], root).stdout.strip()
+    paused, out = bool(st.data.get("paused")), []
+    for u in sorted(st.tasks.values(), key=lambda x: x["id"]):
+        if u.get("stack_on") != parent["id"] or u["status"] in TERMINAL or not u.get("stack_base"):
+            continue
+        has_branch = branch_exists(root, u["branch"])
+        cur = (foreign_base(root, u, u["branch"]) if has_branch else None) or u.get("stack_target") or u["stack_base"]
+        if cur == tip:
+            continue
+        cmd = f"git rebase --onto {tip} {cur}"
+        s, wt = u["status"], u.get("worktree")
+        if s in ("REVIEW", "READY") and wt and os.path.isdir(wt) and not main_dirty(wt) and \
+                git(["rev-parse", "--abbrev-ref", "HEAD"], wt).stdout.strip() == u["branch"]:
+            r = git(["rebase", "--onto", tip, cur], wt, check=False)
+            if r.returncode == 0:
+                u["stack_base"] = tip
+                u.pop("stack_target", None)
+                note(u, f"moved onto {parent['id']}'s new tip {tip[:10]}")
+                line = f"{u['id']}: moved onto {parent['id']}'s new tip {tip[:10]}"
+                if s == "REVIEW":  # the reviewer was reading the old code
+                    u["reviewer"] = None
+                    u["review_round"] = u.get("review_round", 1) + 1
+                    note(u, "review restarts on the moved branch")
+                    line += f"; review restarts (round {u['review_round']})"
+                out.append(line)
+                out += move_stacked(root, cfg, st, u)
+                continue
+            files = git(["diff", "--name-only", "--diff-filter=U"], wt, check=False).stdout.split()
+            git(["rebase", "--abort"], wt, check=False)
+            u["stack_target"] = tip
+            fix = (f"{parent['id']} changed after you built on it, and moving onto its new tip conflicts in "
+                   f"{', '.join(files) or '(see git)'}: in your worktree run `{cmd}`, resolve the conflicts, "
+                   "commit, and report DONE again")
+            note(u, "FIX: " + fix)
+            set_status(u, "NEEDS_FIX", f"conflicts with {parent['id']}'s new tip")
+            write_brief(root, cfg, u, st)
+            out.append(f"CONFLICT {u['id']}: {fix}")
+            out += after_failure(cfg, u, fix, count=False, paused=paused)
+            continue
+        u["stack_target"] = tip  # stack_base stays what the branch really has until it moves
+        fix = (f"{parent['id']} changed after you started on its branch: commit your work, then in your worktree "
+               f"run `{cmd}`, check that your code still fits {parent['id']}'s changes, and go on")
+        note(u, "FIX: " + fix)
+        write_brief(root, cfg, u, st)  # a resumed or new worker reads it there
+        if s in ("RUNNING", "BLOCKED"):
+            out.append(tell_worker(u, fix))
+    return out
 
 
 def cmd_review(a, root):
@@ -1930,6 +2068,14 @@ def next_lines(root, cfg, skip=None):
                 lines.append(f"ASK-USER {t['id']}: merges after {', '.join(gone_after)}, which was cancelled; drop "
                              f"that link ({' and '.join(how)}) or cancel this task?")
                 continue
+            gone_dep = [x for x in t.get("depends_on") or [] if st.tasks.get(x, {}).get("status") == "CANCELLED"]
+            if gone_dep and s not in TERMINAL and s != "QUEUED":
+                keep = [x for x in t["depends_on"] if x not in gone_dep]
+                lines.append(f"ASK-USER {t['id']}: stacked on {', '.join(gone_dep)}, which was cancelled; its branch "
+                             f"still has that work. Drop the link (`dispatcher set {t['id']} depends={','.join(keep)}`: "
+                             f"its own commits then move onto {t['target']} without it, which may send it back to its "
+                             "worker) or cancel this task?")
+                continue
             if s == "QUEUED":
                 gone = [x for x in t.get("depends_on", []) if st.tasks.get(x, {}).get("status") == "CANCELLED"]
                 why = blockers(st, cfg, t)
@@ -2108,6 +2254,8 @@ def cmd_status(a, root):
         after = merge_after(st, t["id"])
         if after and t["status"] not in TERMINAL:
             extra += f" after={','.join(after)}"
+        if t.get("stack_base") and t["status"] not in TERMINAL:
+            extra += f" stacked_on={t.get('stack_on')}"
         last = t["notes"][-1].split(" ", 1)[1] if t.get("notes") else ""
         label = t["status"] + (" (awaiting approval)" if t["status"] == "READY" and cfg["integration"] == "confirm"
                                and not t.get("approved") else "")

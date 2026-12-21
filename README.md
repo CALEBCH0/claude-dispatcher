@@ -284,6 +284,21 @@ for conflicting CLAUDE.md instructions here instead of editing CLAUDE.md. `statu
 - **Dependencies.** `--depends` must name existing, non-cancelled tasks; `set <ID> depends=...`
   checks for cycles. A task whose dependency is cancelled gets an `ASK-USER` line instead of
   waiting forever.
+- **Stacking (`--depends`, on by default).** `--depends T012` does not wait for T012 to merge. Once
+  T012's worker is done (REVIEW or READY), T013 starts from the tip of T012's branch, so it builds
+  on T012's code before review, approval and merge. T013 then merges after T012. Its branch stays on
+  T012's commits until T012 merges; then the integrator runs `git rebase --onto <target> <that tip>`,
+  which moves only T013's own commits (with squash merges, replaying T012's commits would conflict
+  with T012's merge). The reviewer, `check-diff` and the approval line see only T013's own commits.
+  When T012 finishes another round after T013 started (review fixes, a reject, a contract change),
+  `worker-done T012` moves T013 onto T012's new tip: a running worker is told the exact `git rebase
+  --onto` command, and `worker-done T013` refuses until its branch has moved; a finished T013 is
+  rebased by the dispatcher (its review restarts, and tasks stacked on T013 move in turn); a
+  conflict goes back to T013's worker.
+  Only one unmerged dependency can be built on; with two, T013 waits until one has merged. It also
+  waits when T012's branch predates another dependency's merge, which stacking would hide. If T012
+  is cancelled, `next` asks the user to drop the link (T013 then lands without T012's work) or
+  cancel T013. `"stacking": false` in dispatcher.json makes `--depends` wait for the merge again.
 - **Start early, merge after (`--after`) and contracts.** `--after T012` starts a task now and
   holds it at READY until T012 is merged; cycles are checked over `--depends` and `--after`
   together. A task never takes a lock that an unmerged prerequisite (`--after` or `--depends`,

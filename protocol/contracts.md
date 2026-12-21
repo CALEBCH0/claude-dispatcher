@@ -2,7 +2,8 @@
 
 ## Lines and events this topic covers
 - `--after T00X` (on `dispatch`/`new`): start now, merge only after T00X. `--depends` is for a task
-  that needs T00X's finished work to start at all.
+  that needs T00X's finished work to start at all: it starts on T00X's branch once T00X's worker is
+  done (stacked), not after the merge.
 - Worker `STATUS: STUBS`: `dispatcher stubs-done <ID> --commit <STUBS hash> --agent <agent id>
   --worktree <WORKTREE>`, then act on its output.
 - Worker `BLOCKED`, `NEEDS: contract`: see "Changing a contract" below.
@@ -21,7 +22,7 @@ Split only a request with two or more parts that meet at a few functions or type
 - both parts need to change the same functions, or share state both change (a module-level dict,
   a file both write, the same table);
 - the caller can't be tested at all without the real code, and a fake would hide the risky part.
-Then dispatch one task, or two with `--depends`.
+Then dispatch one task, or two with `--depends` (the second starts on the first's finished branch).
 
 ## Who writes the contract
 - You already read the code where the parts meet (earlier in this conversation): write it yourself.

@@ -633,6 +633,187 @@ class After(Base):
         self.assertIn("START T002", self.cli("next"))
 
 
+class Stacking(Base):
+    def done(self, tid, wt):
+        return self.cli("worker-done", tid, "--agent", f"a-{tid}", "--worktree", wt)
+
+    def read(self, *parts):
+        with open(os.path.join(*parts), encoding="utf-8") as f:
+            return f.read()
+
+    def test_depends_starts_on_the_finished_branch_and_merges_only_its_own_commits(self):
+        self.cli("dispatch", "store")  # reviewed: its worker-done leaves it in REVIEW
+        out = self.cli("dispatch", "service", "--depends", "T001")
+        self.assertIn("depends on T001 (RUNNING; starts on its branch once its worker is done)", out)
+        out = self.done("T001", self.fake_worker("T001", {"lib.txt": "store\n"}))
+        self.assertIn("T001 REVIEW", out)
+        self.assertIn("START T002", out)  # no wait for review, approval or merge
+        tip = git(self.root, "rev-parse", "dispatch/T001")
+        self.assertIn("note: stacked on T001 (REVIEW, not merged yet)", self.cli("start", "T002"))
+        t2 = self.board()["tasks"]["T002"]
+        self.assertEqual((t2["base_commit"], t2["stack_base"], t2["stack_on"]), (tip, tip, "T001"))
+        self.assertIn("## Stacked on T001", self.cli("brief", "T002"))
+        self.assertIn("stacked_on=T001", self.cli("status"))
+        wt2 = self.fake_worker("T002", {"use.txt": "uses store\n"})
+        self.assertEqual(self.read(wt2, "lib.txt"), "store\n")  # builds on T001's unmerged work
+        out = self.done("T002", wt2)
+        self.assertIn(f"kept on T001's branch at {tip[:10]} until T001 (REVIEW) merges", out)
+        self.assertIn(f"Range: {tip}..dispatch/T002", out)  # the reviewer sees only T002's commits
+        self.assertEqual(self.cli("check-diff", "T002").strip(), "OK no undeclared exclusive resources")
+        self.cli("review", "T002", "pass")
+        self.assertIn("wait  T002: merges after T001 (REVIEW)", self.cli("next"))
+        self.assertIn("WAIT T002: merges after T001", self.cli("integrate", "T002", code=2))
+        self.commit_main("f.txt", "moved\n")  # main moves on meanwhile
+        self.cli("review", "T001", "pass")
+        self.assertIn("DONE T001", self.cli("integrate", "T001"))
+        out = self.cli("integrate", "T002")
+        self.assertIn("DONE T002", out)
+        files = git(self.root, "show", "--name-only", "--format=", "HEAD").split()
+        self.assertIn("use.txt", files)
+        self.assertNotIn("lib.txt", files)  # T001's commits were dropped, not replayed over its merge
+        self.assertEqual((self.read(self.root, "lib.txt"), self.read(self.root, "f.txt")), ("store\n", "moved\n"))
+
+    def fix_parent(self, wt1, text="v2\n"):
+        """T001 is sent back and fixed after T002 stacked on it. Returns T001's new tip."""
+        self.cli("reject", "T001", "fix it")
+        write(os.path.join(wt1, "lib.txt"), text)
+        git(wt1, "commit", "-qam", "fix(core): v2")
+        return self.done("T001", wt1), git(self.root, "rev-parse", "dispatch/T001")
+
+    def stacked_pair(self, *child_args):
+        self.cli("dispatch", "store", "--no-qc")
+        self.cli("new", "service", "--depends", "T001", *child_args)
+        wt1 = self.fake_worker("T001", {"lib.txt": "v1\n"})
+        self.done("T001", wt1)
+        self.cli("start", "T002")
+        return wt1, git(self.root, "rev-parse", "dispatch/T001")
+
+    def test_finished_child_is_moved_onto_the_parents_fix_before_merge(self):
+        wt1, old = self.stacked_pair("--no-qc")
+        wt2 = self.fake_worker("T002", {"use.txt": "u\n"})
+        self.done("T002", wt2)
+        out, new = self.fix_parent(wt1)
+        self.assertIn(f"T002: moved onto T001's new tip {new[:10]}", out)
+        self.assertEqual(self.read(wt2, "lib.txt"), "v2\n")  # sees the fix now, not only at merge
+        self.assertEqual(self.board()["tasks"]["T002"]["stack_base"], new)
+        self.cli("integrate", "T001")
+        self.assertIn("DONE T002", self.cli("integrate", "T002"))
+        self.assertEqual(self.read(self.root, "lib.txt"), "v2\n")
+        self.assertTrue(os.path.exists(os.path.join(self.root, "use.txt")))
+
+    def test_child_in_review_is_moved_and_reviewed_again(self):
+        wt1, _ = self.stacked_pair()  # T002 is reviewed
+        self.done("T002", self.fake_worker("T002", {"use.txt": "u\n"}))
+        out, _ = self.fix_parent(wt1)
+        self.assertIn("review restarts (round 2)", out)
+        self.assertIn("REVIEW T002 (spawn reviewer)", out)
+        self.assertIn("round 1", self.cli("review", "T002", "pass", "--round", "1", code=1))
+
+    def test_running_child_is_told_to_move_and_held_until_it_has(self):
+        wt1, old = self.stacked_pair("--no-qc")
+        wt2 = self.fake_worker("T002", {"use.txt": "u\n"})
+        out, new = self.fix_parent(wt1)
+        self.assertIn(f"MESSAGE-WORKER T002: T001 changed after you started on its branch: commit your work, then "
+                      f"in your worktree run `git rebase --onto {new} {old}`", out)
+        self.assertIn(f"git rebase --onto {new} {old}", self.cli("brief", "T002"))
+        t2 = self.board()["tasks"]["T002"]
+        self.assertEqual((t2["stack_base"], t2["stack_target"]), (old, new))
+        out = self.done("T002", wt2)  # the worker didn't move
+        self.assertIn(f"not on T001's new tip {new[:10]} yet", out)
+        self.assertEqual(self.board()["tasks"]["T002"]["fail_rounds"], 0)
+        git(wt2, "rebase", "-q", "--onto", new, old)
+        self.assertIn(f"kept on T001's branch at {new[:10]}", self.done("T002", wt2))
+        t2 = self.board()["tasks"]["T002"]
+        self.assertEqual((t2["stack_base"], t2.get("stack_target")), (new, None))
+
+    def test_a_moved_child_moves_its_own_stacked_tasks(self):
+        wt1, _ = self.stacked_pair("--no-qc")
+        self.done("T002", self.fake_worker("T002", {"use.txt": "u\n"}))
+        self.cli("new", "command", "--no-qc", "--depends", "T002")
+        self.cli("start", "T003")
+        wt3 = self.fake_worker("T003", {"cmd.txt": "c\n"})
+        old2 = git(self.root, "rev-parse", "dispatch/T002")
+        out, _ = self.fix_parent(wt1)
+        new2 = git(self.root, "rev-parse", "dispatch/T002")
+        self.assertIn("T002: moved onto T001's new tip", out)
+        self.assertIn(f"MESSAGE-WORKER T003: T002 changed after you started on its branch: commit your work, then "
+                      f"in your worktree run `git rebase --onto {new2} {old2}`", out)
+        git(wt3, "rebase", "-q", "--onto", new2, old2)
+        self.assertEqual(self.read(wt3, "lib.txt"), "v2\n")
+
+    def test_conflict_with_the_parents_fix_goes_back_to_the_child(self):
+        wt1, old = self.stacked_pair("--no-qc")
+        wt2 = self.fake_worker("T002", {"lib.txt": "child edit\n"})
+        self.done("T002", wt2)
+        out, new = self.fix_parent(wt1)
+        self.assertIn(f"CONFLICT T002: T001 changed after you built on it, and moving onto its new tip conflicts "
+                      f"in lib.txt: in your worktree run `git rebase --onto {new} {old}`", out)
+        self.assertIn("RESUME-WORKER a-T002 T002", out)
+        self.assertEqual(git(wt2, "status", "--porcelain"), "")  # the failed rebase was undone
+        self.assertEqual(self.board()["tasks"]["T002"]["fail_rounds"], 0)
+
+    def test_cancelled_parent_asks_and_dropping_it_merges_without_its_work(self):
+        self.cli("dispatch", "store", "--no-qc")
+        self.cli("new", "service", "--no-qc", "--depends", "T001")
+        self.done("T001", self.fake_worker("T001", {"lib.txt": "store\n"}))
+        self.cli("start", "T002")
+        self.done("T002", self.fake_worker("T002", {"use.txt": "u\n"}))
+        self.cli("set", "T001", "status=CANCELLED")
+        self.assertIn("ASK-USER T002: stacked on T001, which was cancelled", self.cli("next"))
+        self.cli("set", "T002", "depends=")
+        self.assertIn("DONE T002", self.cli("integrate", "T002"))
+        self.assertFalse(os.path.exists(os.path.join(self.root, "lib.txt")))
+        self.assertTrue(os.path.exists(os.path.join(self.root, "use.txt")))
+
+    def test_only_one_unmerged_dependency_and_never_one_older_than_the_others(self):
+        self.cli("dispatch", "a", "--no-qc")
+        self.cli("dispatch", "b", "--no-qc")
+        self.cli("new", "c", "--no-qc", "--depends", "T001,T002")
+        self.done("T001", self.fake_worker("T001", {"a.txt": "a\n"}))
+        self.done("T002", self.fake_worker("T002", {"b.txt": "b\n"}))
+        self.assertIn("wait  T003: depends on T001 (READY); depends on T002 (READY)", self.cli("next"))
+        self.cli("integrate", "T001")
+        # T002's branch was made before T001 merged: stacking on it would hide T001's code from T003
+        self.assertIn("wait  T003: depends on T002 (READY; its branch predates T001's merge", self.cli("next"))
+        self.cli("integrate", "T002")
+        self.cli("start", "T003")
+        self.assertIsNone(self.board()["tasks"]["T003"].get("stack_base"))
+
+    def test_chain_merges_in_order(self):
+        self.cli("dispatch", "a", "--no-qc")
+        self.cli("new", "b", "--no-qc", "--depends", "T001")
+        self.cli("new", "c", "--no-qc", "--depends", "T002")
+        self.done("T001", self.fake_worker("T001", {"a.txt": "a\n"}))
+        self.cli("start", "T002")
+        self.done("T002", self.fake_worker("T002", {"b.txt": "b\n"}))
+        self.cli("start", "T003")
+        wt3 = self.fake_worker("T003", {"c.txt": "c\n"})
+        self.assertTrue(os.path.exists(os.path.join(wt3, "a.txt")))
+        self.done("T003", wt3)
+        self.assertIn("wait  T002: merges after T001", self.cli("next"))
+        for tid in ("T001", "T002", "T003"):
+            self.assertIn(f"DONE {tid}", self.cli("integrate", tid))
+        for name in ("a.txt", "b.txt", "c.txt"):
+            self.assertTrue(os.path.exists(os.path.join(self.root, name)))
+        files = git(self.root, "show", "--name-only", "--format=", "HEAD").split()
+        self.assertIn("c.txt", files)
+        self.assertFalse({"a.txt", "b.txt"} & set(files))  # T003's merge holds only its own change
+
+
+class NoStacking(Base):
+    CONFIG = {"stacking": False}
+
+    def test_depends_waits_for_the_merge(self):
+        self.cli("dispatch", "store", "--no-qc")
+        self.cli("new", "service", "--no-qc", "--depends", "T001")
+        self.cli("worker-done", "T001", "--agent", "a1", "--worktree", self.fake_worker("T001", {"lib.txt": "s\n"}))
+        self.assertIn("wait  T002: depends on T001 (READY)", self.cli("next"))
+        self.cli("integrate", "T001")
+        self.cli("start", "T002")
+        t2 = self.board()["tasks"]["T002"]
+        self.assertEqual((t2["base_commit"], t2.get("stack_base")), (git(self.root, "rev-parse", "main"), None))
+
+
 class AfterApproval(Base):
     CONFIG = {"integration": "confirm"}
 
