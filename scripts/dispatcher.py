@@ -401,10 +401,38 @@ def note(task, text):
     task["updated"] = now()
 
 
+def undo_integration(task):
+    """Put a task's worktree back to the branch tip the integrator recorded right after its rebase
+    (`integrate_tip`). Undoes whatever a stopped integration left: its changelog commit (which the
+    next attempt would refuse as a worker edit of CHANGELOG.md), a half-written changelog, a
+    detached test-first checkout, or a squash that moved the branch. Returns a note or None."""
+    tip, wt, branch = task.pop("integrate_tip", None), task.get("worktree"), task.get("branch")
+    if not tip or not wt or not os.path.isdir(wt):
+        return None
+    if git(["rev-parse", "HEAD"], wt, check=False).stdout.strip() == tip and \
+            not git(["status", "--porcelain"], wt, check=False).stdout.strip():
+        return None
+    # The worktree was clean at `tip` (rebase_task checks that), so every change since came from
+    # the integrator or its check run. Ignored build output stays.
+    git(["rebase", "--abort"], wt, check=False)
+    r = git(["checkout", "-q", "-f", "-B", branch, tip], wt, check=False)
+    if r.returncode != 0:
+        return (f"could not undo the stopped integration ({(r.stderr or r.stdout).strip()[:200]}); "
+                f"run `git checkout -f -B {branch} {tip}` in {wt}")
+    git(["clean", "-fdq"], wt, check=False)
+    return f"undid the stopped integration: worktree reset to {tip[:10]}"
+
+
 def set_status(task, status, why=None):
     if status not in STATUSES:
         raise SystemExit(f"error: bad status {status}")
     old = task["status"]
+    if old == "INTEGRATING" and status != "DONE":
+        undone = undo_integration(task)
+        if undone:
+            note(task, undone)
+    elif status == "DONE":
+        task.pop("integrate_tip", None)
     task["status"] = status
     if status not in ("READY", "INTEGRATING", "DONE"):
         task["approved"] = False  # changed work needs a new approval

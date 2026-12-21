@@ -3,10 +3,12 @@ Stdlib only. Run from the plugin root:  python -m unittest discover tests"""
 import json
 import os
 import shutil
+import signal
 import stat
 import subprocess
 import sys
 import tempfile
+import time
 import unittest
 
 HERE = os.path.dirname(os.path.abspath(__file__))
@@ -212,6 +214,76 @@ class Lifecycle(Base):
         out = self.cli("next")
         self.assertIn("RESUME T001 (INTERRUPTED): run `dispatcher respawn T001`", out)
         self.assertIn("SPAWN reviewer T002", out)
+
+
+class StoppedIntegration(Base):
+    """A merge that stops partway must not leave its changelog commit on the task branch: the next
+    attempt would refuse it as a worker edit of CHANGELOG.md."""
+
+    def _ready_task(self):
+        write(os.path.join(self.root, "CHANGELOG.md"), "# Changelog\n")
+        git(self.root, "add", "-A")
+        git(self.root, "commit", "-qm", "changelog")
+        self.cli("dispatch", "x", "--title", "add x", "--no-qc", "--areas", "core")
+        wt = self.fake_worker("T001", {"x.txt": "x\n", ".changes/T001.md": "- Added: add x\n"})
+        self.cli("worker-done", "T001", "--agent", "a1", "--worktree", wt)
+        return wt
+
+    def test_merge_killed_during_checks_is_undone_and_retried(self):
+        # The check sleeps only on its first run, so the test can kill that run and the retry passes.
+        marker = os.path.join(self.tmp, "checks-started").replace("\\", "/")
+        run = (f'"{sys.executable}" -c "import os,sys,time; p=sys.argv[1]; first=not os.path.exists(p); '
+               f"open(p,'a').close(); time.sleep(60 if first else 0)\" \"{marker}\"")
+        self.set_config(commands={"integration_check": [{"cwd": ".", "run": run, "timeout": 120}]})
+        wt = self._ready_task()
+
+        p = subprocess.Popen([sys.executable, CLI, "integrate", "T001"], cwd=self.root, env=ENV,
+                             stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                             start_new_session=(os.name != "nt"))
+        for _ in range(300):
+            if os.path.exists(marker) or p.poll() is not None:
+                break
+            time.sleep(0.1)
+        self.addCleanup(p.stdout.close)
+        if p.poll() is not None:
+            self.fail("integrate ended before its checks started:\n" + p.stdout.read().decode())
+        if os.name == "nt":
+            subprocess.run(["taskkill", "/F", "/T", "/PID", str(p.pid)], capture_output=True)
+        else:
+            os.killpg(p.pid, signal.SIGKILL)
+        p.wait()
+        self.assertIn("chore(changelog)", git(wt, "log", "--format=%s", "main..HEAD"))
+
+        self.cli("reconcile", "--source", "startup")
+        t = self.board()["tasks"]["T001"]
+        self.assertEqual(t["status"], "READY")
+        self.assertNotIn("integrate_tip", t)
+        self.assertTrue(any("undid the stopped integration" in n for n in t["notes"]), t["notes"])
+        self.assertNotIn("chore(changelog)", git(wt, "log", "--format=%s", "main..HEAD"))
+        self.assertTrue(os.path.exists(os.path.join(wt, ".changes", "T001.md")))
+
+        self.assertIn("DONE T001", self.cli("integrate", "T001"))
+        self.assertEqual(git(self.root, "show", "main:CHANGELOG.md").count("add x"), 1)
+        self.assertEqual(len(git(self.root, "show", "main:.claude/history.jsonl").splitlines()), 1)
+
+    def test_set_out_of_integrating_undoes_leftovers(self):
+        # What a stop inside _write_metadata leaves: a commit plus uncommitted and untracked files.
+        wt = self._ready_task()
+        tip = git(wt, "rev-parse", "HEAD")
+        p = os.path.join(self.root, ".claude", "runtime", "tasks.json")
+        b = self.board()
+        b["tasks"]["T001"].update(status="INTEGRATING", integrate_tip=tip)
+        write(p, json.dumps(b))
+        write(os.path.join(wt, "CHANGELOG.md"), "# Changelog\n- add x\n")
+        git(wt, "commit", "-qam", "chore(changelog): fold changelog fragment")
+        write(os.path.join(wt, "CHANGELOG.md"), "# Changelog\n- add x\n- again\n")
+        write(os.path.join(wt, "stray.txt"), "left by the check run\n")
+
+        self.cli("set", "T001", "status=READY")
+        self.assertEqual(git(wt, "rev-parse", "HEAD"), tip)
+        self.assertEqual(git(wt, "status", "--porcelain"), "")
+        self.assertNotIn("integrate_tip", self.board()["tasks"]["T001"])
+        self.assertIn("DONE T001", self.cli("integrate", "T001"))
 
 
 class Usage(Base):

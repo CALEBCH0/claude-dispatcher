@@ -4,6 +4,9 @@ Notable changes to the dispatcher plugin. Versions match `.claude-plugin/plugin.
 
 ## Unreleased
 
+### Fixed
+- `dispatcher` A merge stopped partway (session ended, process killed, git error) no longer leaves its changelog commit on the task branch, so the next `integrate` no longer refuses the task as a worker edit of CHANGELOG.md. The worktree goes back to its tip from before the stopped merge when the task leaves INTEGRATING.
+
 ## [0.14.0] - 2026-11-20
 
 ### Added

@@ -272,6 +272,11 @@ def run(root, tid):
         return _fail(root, tid, f"integration stopped: {str(e)[:300]}")
 
 
+def _save_tip(root, tid, sha):
+    with d.State(root) as st:
+        st.get(tid)["integrate_tip"] = sha
+
+
 def _integrate(root, cfg, tid, t):
     wt, branch, target = t.get("worktree"), t["branch"], t["target"]
     if not wt or not os.path.isdir(wt):
@@ -294,6 +299,10 @@ def _integrate(root, cfg, tid, t):
         if broken:
             return _fail(root, tid, "co-change rules: " + "; ".join(broken))
         t["rule_skips"] = {k: v for k, v in skips.items() if k in fired}
+        # From here on the integrator changes the worktree (test-first checkout, changelog commit,
+        # squash). If it stops before a merge or a handled failure, the task leaves INTEGRATING
+        # (reconcile, `set`, the RuntimeError handler) and set_status resets the worktree to this.
+        _save_tip(root, tid, d.git(["rev-parse", "HEAD"], wt).stdout.strip())
         if t.get("tdd"):
             err = _tdd_gate(root, cfg, t, wt)
             if err:

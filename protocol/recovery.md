@@ -1,7 +1,9 @@
 # Recovery and odd states
 
 - Background agents die with the session. On startup/resume the hook reconciles: RUNNING ->
-  INTERRUPTED, INTEGRATING -> READY, lost reviewers cleared. `next` then says what to do.
+  INTERRUPTED, INTEGRATING -> READY (the worktree goes back to its tip before the stopped merge, so
+  the integrator's changelog commit doesn't block the next attempt), lost reviewers cleared. `next`
+  then says what to do.
 - `RESUME <ID>` / `RESPAWN <ID>`: `dispatcher respawn <ID>` (commits WIP in a leftover worktree,
   removes it, keeps the branch) then spawn the worker from its SPAWN block; the brief tells it to
   check out the existing branch.
